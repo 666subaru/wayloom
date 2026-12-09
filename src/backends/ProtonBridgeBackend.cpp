@@ -919,7 +919,23 @@ void ProtonBridgeBackend::stop() {
 }
 
 void ProtonBridgeBackend::setPaused(bool paused) {
+    if (m_paused == paused) {
+        return;
+    }
     m_paused = paused;
+    if (m_bridgeProcess && !m_stopping) {
+        sendControlCommand({QStringLiteral("-control"),
+                            paused ? QStringLiteral("pause") : QStringLiteral("play")});
+    }
+    if (paused) {
+        if (m_captureTimer && m_captureTimer->isActive()) {
+            m_captureTimer->stop();
+        }
+    } else {
+        if (m_captureTimer && !m_captureTimer->isActive() && m_x11Capturer.isConnected()) {
+            m_captureTimer->start(qMax(8, 1000 / m_fpsLimit));
+        }
+    }
 }
 
 void ProtonBridgeBackend::setVolume(int volume) {

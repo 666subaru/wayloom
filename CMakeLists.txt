@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Wayloom VERSION 0.3.0 LANGUAGES CXX)
+project(Wayloom VERSION 0.3.1 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -10,6 +10,7 @@ set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 find_package(Qt6 6.5 REQUIRED COMPONENTS
     Core
+    DBus
     Gui
     Network
     Widgets
@@ -39,6 +40,8 @@ add_executable(wayloom
     src/core/ProtonFinder.cpp
     src/core/ConfigManager.h
     src/core/ConfigManager.cpp
+    src/core/FullscreenMonitor.h
+    src/core/FullscreenMonitor.cpp
     src/core/HostEnv.h
     src/core/HardwareDetector.h
     src/core/HardwareDetector.cpp
@@ -80,6 +83,7 @@ target_include_directories(wayloom PRIVATE
 
 target_link_libraries(wayloom PRIVATE
     Qt6::Core
+    Qt6::DBus
     Qt6::Gui
     Qt6::Network
     Qt6::Widgets

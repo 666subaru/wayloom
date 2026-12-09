@@ -3,6 +3,8 @@
 #include <LayerShellQt/Window>
 #include <QGuiApplication>
 #include <QPalette>
+#include <QResizeEvent>
+#include <QShowEvent>
 #include <QWindow>
 
 namespace wayloom {
@@ -36,6 +38,7 @@ LayerHostWindow::LayerHostWindow(QScreen *targetScreen, QWidget *parent)
     setAttribute(Qt::WA_DontCreateNativeAncestors);
     setAttribute(Qt::WA_NativeWindow);
     setAttribute(Qt::WA_ShowWithoutActivating);
+    setAttribute(Qt::WA_TransparentForMouseEvents, true);
     setFocusPolicy(Qt::NoFocus);
 
     // Pure black background avoids white flashes during transitions
@@ -49,9 +52,10 @@ LayerHostWindow::LayerHostWindow(QScreen *targetScreen, QWidget *parent)
 
     const bool isWayland = QGuiApplication::platformName().contains(QStringLiteral("wayland"), Qt::CaseInsensitive);
     if (isWayland) {
-        setWindowFlags(Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus);
+        setWindowFlags(Qt::FramelessWindowHint | Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput);
     } else {
-        setWindowFlags(Qt::FramelessWindowHint | Qt::WindowStaysOnBottomHint | Qt::Tool | Qt::WindowDoesNotAcceptFocus);
+        setWindowFlags(Qt::FramelessWindowHint | Qt::WindowStaysOnBottomHint | Qt::Tool |
+                       Qt::WindowDoesNotAcceptFocus | Qt::WindowTransparentForInput);
     }
 
     if (m_screen) {
@@ -82,12 +86,22 @@ void LayerHostWindow::configureWaylandLayer() {
     if (m_screen) {
         win->setScreen(m_screen);
     }
+    win->setFlag(Qt::WindowTransparentForInput, true);
 
     const bool isWayland = QGuiApplication::platformName().contains(QStringLiteral("wayland"), Qt::CaseInsensitive);
     if (isWayland) {
         auto *layerWindow = LayerShellQt::Window::get(win);
         if (layerWindow) {
-            layerWindow->setLayer(LayerShellQt::Window::LayerBackground);
+            // On KDE Plasma (KWin), plasmashell's static desktop also occupies LayerBackground (layer 0),
+            // so clicking/right-clicking the desktop raises plasmashell above LayerBackground and hides the
+            // animated wallpaper. Using LayerBottom (layer 1) keeps Wayloom permanently above plasmashell's
+            // static desktop while staying strictly below all normal windows (layer 2), panels (layer 3),
+            // and right-click context menus — and WindowTransparentForInput passes desktop clicks through.
+            const QString desktop = qEnvironmentVariable("XDG_CURRENT_DESKTOP");
+            const bool isKde = desktop.contains(QStringLiteral("KDE"), Qt::CaseInsensitive) ||
+                               !qEnvironmentVariableIsEmpty("KDE_FULL_SESSION");
+            layerWindow->setLayer(isKde ? LayerShellQt::Window::LayerBottom
+                                        : LayerShellQt::Window::LayerBackground);
             LayerShellQt::Window::Anchors anchors;
             anchors.setFlag(LayerShellQt::Window::AnchorTop);
             anchors.setFlag(LayerShellQt::Window::AnchorBottom);
@@ -110,6 +124,8 @@ void LayerHostWindow::setContentWidget(QWidget *content) {
     m_content = content;
     if (m_content) {
         m_content->setParent(this);
+        m_content->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+        m_content->setFocusPolicy(Qt::NoFocus);
         m_layout->addWidget(m_content);
         m_content->show();
     }
@@ -129,7 +145,30 @@ void LayerHostWindow::presentOnBackground() {
     if (m_screen) {
         setGeometry(m_screen->geometry());
     }
+    applyInputPassThrough();
     show();
+}
+
+void LayerHostWindow::showEvent(QShowEvent *event) {
+    QWidget::showEvent(event);
+    applyInputPassThrough();
+}
+
+void LayerHostWindow::resizeEvent(QResizeEvent *event) {
+    QWidget::resizeEvent(event);
+    applyInputPassThrough();
+}
+
+void LayerHostWindow::applyInputPassThrough() {
+    setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    if (m_content) {
+        m_content->setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    }
+    if (QWindow *win = windowHandle()) {
+        if (!win->flags().testFlag(Qt::WindowTransparentForInput)) {
+            win->setFlag(Qt::WindowTransparentForInput, true);
+        }
+    }
 }
 
 } // namespace wayloom

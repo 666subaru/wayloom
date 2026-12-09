@@ -18,8 +18,13 @@ public:
     void clearContentWidget();
     void presentOnBackground();
 
+protected:
+    void showEvent(QShowEvent *event) override;
+    void resizeEvent(QResizeEvent *event) override;
+
 private:
     void configureWaylandLayer();
+    void applyInputPassThrough();
 
     QScreen *m_screen = nullptr;
     QVBoxLayout *m_layout = nullptr;

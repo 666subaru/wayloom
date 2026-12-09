@@ -2,6 +2,7 @@
 
 #include "backends/WallpaperBackend.h"
 #include "core/ConfigManager.h"
+#include "core/FullscreenMonitor.h"
 #include "core/HardwareDetector.h"
 #include "core/ProtonFinder.h"
 #include "core/WallpaperItem.h"
@@ -20,6 +21,8 @@ struct ActiveScreenSession {
     WallpaperBackend *backend = nullptr;
     WallpaperItem item;
     BackendMode resolvedMode = BackendMode::Auto;
+    bool effectivelyPaused = false;
+    bool fpsThrottled = false;
 };
 
 class WallpaperManager : public QObject {
@@ -44,6 +47,7 @@ public:
     void stopAll();
 
     void setPausedAll(bool paused);
+    void reapplyPowerPolicy();
     void setMuted(const QString &screenName, bool muted);
     void setVolume(const QString &screenName, int volume);
     void setScaleMode(const QString &screenName, ScaleMode mode);
@@ -76,7 +80,10 @@ private:
     QMap<QString, ActiveScreenSession> m_sessions;
 
     QTimer *m_powerTimer = nullptr;
+    FullscreenMonitor *m_fullscreenMonitor = nullptr;
+    bool m_pausedByUser = false;
     bool m_pausedByBattery = false;
+    bool m_pausedByFullscreen = false;
 
     QTimer *m_playlistTimer = nullptr;
     QString m_playlistScreen;

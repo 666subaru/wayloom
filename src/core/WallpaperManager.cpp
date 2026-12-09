@@ -18,9 +18,16 @@ WallpaperManager::WallpaperManager(QObject *parent)
     , m_hw(HardwareDetector::detect())
     , m_config(ConfigManager::load())
     , m_powerTimer(new QTimer(this))
+    , m_fullscreenMonitor(new FullscreenMonitor(this))
     , m_playlistTimer(new QTimer(this)) {
     connect(m_powerTimer, &QTimer::timeout, this, &WallpaperManager::onPowerMonitorTick);
-    m_powerTimer->start(8000);
+    m_powerTimer->start(5000);
+
+    connect(m_fullscreenMonitor, &FullscreenMonitor::obscuredOutputsChanged,
+            this, [this](const QSet<QString> &) {
+                reapplyPowerPolicy();
+            });
+    m_fullscreenMonitor->start();
 
     connect(m_playlistTimer, &QTimer::timeout, this, &WallpaperManager::nextPlaylistItem);
 }
@@ -173,6 +180,7 @@ bool WallpaperManager::applyWallpaper(QScreen *screen, const WallpaperItem &item
 
     Q_EMIT statusChanged(QStringLiteral("[%1] %2 → %3")
                              .arg(screenName, item.title, backend->backendName()));
+    reapplyPowerPolicy();
     return true;
 }
 
@@ -204,11 +212,8 @@ void WallpaperManager::stopAll() {
 }
 
 void WallpaperManager::setPausedAll(bool paused) {
-    for (auto &s : m_sessions) {
-        if (s.backend) {
-            s.backend->setPaused(paused);
-        }
-    }
+    m_pausedByUser = paused;
+    reapplyPowerPolicy();
 }
 
 void WallpaperManager::setMuted(const QString &screenName, bool muted) {
@@ -350,23 +355,59 @@ void WallpaperManager::nextPlaylistItem() {
 }
 
 void WallpaperManager::onPowerMonitorTick() {
-    if (m_sessions.isEmpty()) return;
+    reapplyPowerPolicy();
+}
+
+void WallpaperManager::reapplyPowerPolicy() {
+    if (m_sessions.isEmpty()) {
+        return;
+    }
 
     const bool onBatt = HardwareDetector::isOnBatteryPower();
-    if (onBatt && m_config.onBatteryAction == QLatin1String("pause")) {
-        if (!m_pausedByBattery) {
-            m_pausedByBattery = true;
-            setPausedAll(true);
-            Q_EMIT statusChanged(QStringLiteral("Pil gücü algılandı — duvar kağıtları duraklatıldı."));
+    const bool battPause = onBatt && (m_config.onBatteryAction == QLatin1String("pause"));
+    const bool battFps30 = onBatt && (m_config.onBatteryAction == QLatin1String("fps30"));
+    const bool fsPausePolicy = (m_config.onFullscreenAction == QLatin1String("pause"));
+    const bool fsFps30Policy = (m_config.onFullscreenAction == QLatin1String("fps30"));
+
+    bool anyFsPaused = false;
+    for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it) {
+        const QString &screenName = it.key();
+        ActiveScreenSession &s = it.value();
+        if (!s.backend) continue;
+
+        const bool screenObscured = m_fullscreenMonitor && m_fullscreenMonitor->isScreenObscured(screenName);
+        const bool fsPause = screenObscured && fsPausePolicy;
+        const bool fsFps30 = screenObscured && fsFps30Policy;
+        if (fsPause) anyFsPaused = true;
+
+        const bool wantPause = m_pausedByUser || battPause || fsPause;
+        const bool wantFps30 = !wantPause && (battFps30 || fsFps30);
+
+        if (wantPause != s.effectivelyPaused) {
+            s.effectivelyPaused = wantPause;
+            s.backend->setPaused(wantPause);
         }
-    } else if (onBatt && m_config.onBatteryAction == QLatin1String("fps30")) {
-        for (auto &s : m_sessions) {
-            if (s.backend) s.backend->setFpsLimit(30);
+        if (wantFps30 != s.fpsThrottled) {
+            s.fpsThrottled = wantFps30;
+            const int baseFps = m_config.screens.contains(screenName)
+                ? m_config.screens.value(screenName).fpsLimit
+                : 60;
+            s.backend->setFpsLimit(wantFps30 ? 30 : baseFps);
         }
-    } else if (!onBatt && m_pausedByBattery) {
-        m_pausedByBattery = false;
-        setPausedAll(false);
-        Q_EMIT statusChanged(QStringLiteral("Şarj gücü algılandı — duvar kağıtları devam ediyor."));
+    }
+
+    if (battPause != m_pausedByBattery) {
+        m_pausedByBattery = battPause;
+        Q_EMIT statusChanged(battPause
+            ? QStringLiteral("Pil gücü algılandı — duvar kağıtları duraklatıldı.")
+            : QStringLiteral("Şarj gücü algılandı — duvar kağıtları devam ediyor."));
+    }
+
+    if (anyFsPaused != m_pausedByFullscreen) {
+        m_pausedByFullscreen = anyFsPaused;
+        Q_EMIT statusChanged(anyFsPaused
+            ? QStringLiteral("Tam ekran uygulama algılandı — duvar kağıdı duraklatıldı.")
+            : QStringLiteral("Tam ekran uygulama kapandı — duvar kağıdı devam ediyor."));
     }
 }
 

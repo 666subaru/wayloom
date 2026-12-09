@@ -1786,6 +1786,7 @@ void MainWindow::onOpenSettings() {
     connect(&dlg, &SettingsDialog::customFoldersChanged, this, &MainWindow::refreshLibrary);
     connect(&dlg, &SettingsDialog::languageChanged, this, &MainWindow::retranslateUi);
     dlg.exec();
+    m_manager->reapplyPowerPolicy();
 }
 
 void MainWindow::onResetCustomProperties() {

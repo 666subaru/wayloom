@@ -182,10 +182,15 @@ void WebEngineBackend::setPaused(bool paused) {
     if (!m_view || !m_view->page()) {
         return;
     }
-    m_view->page()->setLifecycleState(
-        paused ? QWebEnginePage::LifecycleState::Frozen
-               : QWebEnginePage::LifecycleState::Active
-    );
+    m_view->page()->setAudioMuted(paused ? true : m_muted);
+    if (paused) {
+        // Qt6 Chromium refuses to freeze a visible page; mark it hidden first
+        m_view->page()->setVisible(false);
+        m_view->page()->setLifecycleState(QWebEnginePage::LifecycleState::Frozen);
+    } else {
+        m_view->page()->setLifecycleState(QWebEnginePage::LifecycleState::Active);
+        m_view->page()->setVisible(true);
+    }
 }
 
 void WebEngineBackend::setVolume(int volume) {
