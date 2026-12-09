@@ -124,9 +124,8 @@ void LayerHostWindow::setContentWidget(QWidget *content) {
     m_content = content;
     if (m_content) {
         m_content->setParent(this);
-        m_content->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-        m_content->setFocusPolicy(Qt::NoFocus);
         m_layout->addWidget(m_content);
+        applyInputPassThrough();
         m_content->show();
     }
 }
@@ -149,6 +148,14 @@ void LayerHostWindow::presentOnBackground() {
     show();
 }
 
+void LayerHostWindow::setInteractive(bool interactive) {
+    if (m_interactive == interactive) {
+        return;
+    }
+    m_interactive = interactive;
+    applyInputPassThrough();
+}
+
 void LayerHostWindow::showEvent(QShowEvent *event) {
     QWidget::showEvent(event);
     applyInputPassThrough();
@@ -160,15 +167,36 @@ void LayerHostWindow::resizeEvent(QResizeEvent *event) {
 }
 
 void LayerHostWindow::applyInputPassThrough() {
-    setAttribute(Qt::WA_TransparentForMouseEvents, true);
+    const bool passThrough = !m_interactive;
+    setAttribute(Qt::WA_TransparentForMouseEvents, passThrough);
+    setMouseTracking(m_interactive);
+    setFocusPolicy(m_interactive ? Qt::StrongFocus : Qt::NoFocus);
+
     if (m_content) {
-        m_content->setAttribute(Qt::WA_TransparentForMouseEvents, true);
-    }
-    if (QWindow *win = windowHandle()) {
-        if (!win->flags().testFlag(Qt::WindowTransparentForInput)) {
-            win->setFlag(Qt::WindowTransparentForInput, true);
+        m_content->setAttribute(Qt::WA_TransparentForMouseEvents, passThrough);
+        m_content->setMouseTracking(m_interactive);
+        m_content->setFocusPolicy(m_interactive ? Qt::StrongFocus : Qt::NoFocus);
+        if (m_interactive) {
+            m_content->setFocus();
         }
     }
+
+    if (QWindow *win = windowHandle()) {
+        win->setFlag(Qt::WindowTransparentForInput, passThrough);
+        win->setFlag(Qt::WindowDoesNotAcceptFocus, passThrough);
+
+        const bool isWayland = QGuiApplication::platformName().contains(QStringLiteral("wayland"), Qt::CaseInsensitive);
+        if (isWayland) {
+            if (auto *layerWindow = LayerShellQt::Window::get(win)) {
+                layerWindow->setKeyboardInteractivity(
+                    m_interactive
+                        ? LayerShellQt::Window::KeyboardInteractivityOnDemand
+                        : LayerShellQt::Window::KeyboardInteractivityNone);
+            }
+        }
+        win->requestUpdate();
+    }
+    update();
 }
 
 } // namespace wayloom

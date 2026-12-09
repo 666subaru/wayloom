@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version string (e.g. 0.3.1)'
+        description: 'Version string (e.g. 0.3.2)'
         required: false
-        default: '0.3.1'
+        default: '0.3.2'
 
 permissions:
   contents: write
@@ -34,7 +34,7 @@ jobs:
             libpipewire-0.3-modules libspa-0.2-modules \
             libx11-dev libxext-dev libxcomposite-dev libxfixes-dev \
             libgl-dev libegl-dev libvulkan-dev libxkbcommon-dev \
-            libwayland-dev wayland-protocols libwayland-bin \
+            libwayland-dev wayland-protocols libwayland-bin libei-dev \
             libnss3 libnspr4 libasound2t64 libdbus-1-dev libfontconfig1-dev \
             libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
             libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 \
@@ -78,7 +78,7 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             VER="${GITHUB_REF_NAME#v}"
           else
-            VER="${{ github.event.inputs.version || '0.3.1' }}"
+            VER="${{ github.event.inputs.version || '0.3.2' }}"
           fi
           echo "RELEASE_VERSION=$VER" >> "$GITHUB_ENV"
           chmod +x scripts/build-appimage.sh

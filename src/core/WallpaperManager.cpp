@@ -141,11 +141,13 @@ bool WallpaperManager::applyWallpaper(QScreen *screen, const WallpaperItem &item
     backend->setFpsLimit(cfg.fpsLimit);
     backend->setPlaybackSpeed(cfg.playbackSpeed);
     backend->setFlipHorizontal(cfg.flipHorizontal);
+    backend->setInteractive(cfg.interactive);
 
     LayerHostWindow *host = nullptr;
     if (backend->widget() != nullptr) {
         host = new LayerHostWindow(screen);
         host->setContentWidget(backend->widget());
+        host->setInteractive(cfg.interactive);
         host->presentOnBackground();
     }
 
@@ -274,6 +276,24 @@ void WallpaperManager::setFlipHorizontal(const QString &screenName, bool flip) {
         m_config.screens[screenName].flipHorizontal = flip;
         saveConfig();
     }
+}
+
+void WallpaperManager::setInteractive(const QString &screenName, bool interactive) {
+    if (auto it = m_sessions.find(screenName); it != m_sessions.end()) {
+        if (it->hostWindow) {
+            it->hostWindow->setInteractive(interactive);
+        }
+        if (it->backend) {
+            it->backend->setInteractive(interactive);
+        }
+    }
+    if (m_config.screens.contains(screenName)) {
+        m_config.screens[screenName].interactive = interactive;
+        saveConfig();
+    }
+    Q_EMIT statusChanged(interactive
+        ? QStringLiteral("Etkileşimli Mod açık — fare ve klavye duvar kağıdına yönlendiriliyor.")
+        : QStringLiteral("Etkileşimli Mod kapalı — masaüstü sağ tık aktif."));
 }
 
 void WallpaperManager::applyCustomProperties(const QString &screenName,

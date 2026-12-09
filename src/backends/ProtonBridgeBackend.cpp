@@ -8,12 +8,15 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QKeyEvent>
+#include <QMouseEvent>
 #include <QPainter>
 #include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QTextStream>
 #include <QThread>
+#include <QWheelEvent>
 
 #include <csignal>
 #include <sys/stat.h>
@@ -59,6 +62,83 @@ void ProtonGlCanvas::submitFrame(const CapturedFrame &frame, bool clearOverlay) 
 void ProtonGlCanvas::setScaleMode(ScaleMode mode) {
     m_scaleMode = mode;
     update();
+}
+
+namespace {
+uint32_t qtButtonToLinuxCode(Qt::MouseButton btn) {
+    switch (btn) {
+    case Qt::LeftButton: return 0x110;   // BTN_LEFT
+    case Qt::RightButton: return 0x111;  // BTN_RIGHT
+    case Qt::MiddleButton: return 0x112; // BTN_MIDDLE
+    case Qt::BackButton: return 0x113;   // BTN_SIDE
+    case Qt::ForwardButton: return 0x114;// BTN_EXTRA
+    default: return 0;
+    }
+}
+} // namespace
+
+void ProtonGlCanvas::mouseMoveEvent(QMouseEvent *event) {
+    if (width() > 0 && height() > 0) {
+        double nx = event->position().x() / static_cast<double>(width());
+        const double ny = event->position().y() / static_cast<double>(height());
+        if (m_flipHorizontal) nx = 1.0 - nx;
+        Q_EMIT pointerMoved(nx, ny);
+    }
+    QOpenGLWidget::mouseMoveEvent(event);
+}
+
+void ProtonGlCanvas::mousePressEvent(QMouseEvent *event) {
+    setFocus(Qt::MouseFocusReason);
+    if (width() > 0 && height() > 0) {
+        double nx = event->position().x() / static_cast<double>(width());
+        const double ny = event->position().y() / static_cast<double>(height());
+        if (m_flipHorizontal) nx = 1.0 - nx;
+        Q_EMIT pointerMoved(nx, ny);
+    }
+    const uint32_t code = qtButtonToLinuxCode(event->button());
+    if (code != 0) {
+        Q_EMIT mouseButtonChanged(code, true);
+    }
+    event->accept();
+}
+
+void ProtonGlCanvas::mouseReleaseEvent(QMouseEvent *event) {
+    const uint32_t code = qtButtonToLinuxCode(event->button());
+    if (code != 0) {
+        Q_EMIT mouseButtonChanged(code, false);
+    }
+    event->accept();
+}
+
+void ProtonGlCanvas::wheelEvent(QWheelEvent *event) {
+    const QPoint angle = event->angleDelta();
+    // Linux/libei discrete scroll: positive Y scrolls down, Qt positive Y scrolls up
+    const int dx = angle.x() / 120;
+    const int dy = -(angle.y() / 120);
+    if (dx != 0 || dy != 0) {
+        Q_EMIT wheelScrolled(dx, dy);
+    }
+    event->accept();
+}
+
+void ProtonGlCanvas::keyPressEvent(QKeyEvent *event) {
+    if (!event->isAutoRepeat()) {
+        const quint32 sc = event->nativeScanCode();
+        if (sc >= 8) {
+            Q_EMIT keyStateChanged(sc - 8, true);
+        }
+    }
+    event->accept();
+}
+
+void ProtonGlCanvas::keyReleaseEvent(QKeyEvent *event) {
+    if (!event->isAutoRepeat()) {
+        const quint32 sc = event->nativeScanCode();
+        if (sc >= 8) {
+            Q_EMIT keyStateChanged(sc - 8, false);
+        }
+    }
+    event->accept();
 }
 
 void ProtonGlCanvas::setFlipHorizontal(bool flip) {
@@ -333,6 +413,21 @@ ProtonBridgeBackend::ProtonBridgeBackend(const EnvironmentStatus &env,
     connect(&m_pwCapturer, &PipeWireFrameCapturer::logMessage, this, [this](const QString &msg) {
         appendLog(QStringLiteral("[Wayloom] ") + msg, false);
     });
+    connect(&m_inputBridge, &GamescopeInputBridge::logMessage, this, [this](const QString &msg) {
+        appendLog(QStringLiteral("[Wayloom] ") + msg, false);
+    });
+    connect(m_canvas, &ProtonGlCanvas::pointerMoved, this, [this](double nx, double ny) {
+        m_inputBridge.sendPointerMoveNormalized(nx, ny);
+    });
+    connect(m_canvas, &ProtonGlCanvas::mouseButtonChanged, this, [this](uint32_t btn, bool pressed) {
+        m_inputBridge.sendMouseButton(btn, pressed);
+    });
+    connect(m_canvas, &ProtonGlCanvas::wheelScrolled, this, [this](int dx, int dy) {
+        m_inputBridge.sendScroll(dx, dy);
+    });
+    connect(m_canvas, &ProtonGlCanvas::keyStateChanged, this, [this](uint32_t evdevKey, bool pressed) {
+        m_inputBridge.sendKey(evdevKey, pressed);
+    });
 }
 
 ProtonBridgeBackend::~ProtonBridgeBackend() {
@@ -438,6 +533,7 @@ void ProtonBridgeBackend::appendLog(const QString &text, bool parseStream) {
 
     static const QRegularExpression pwNodeRe(QStringLiteral(R"(node ID:\s*(\d+))"));
     static const QRegularExpression xwDispRe(QStringLiteral(R"(Starting Xwayland on\s+(:\d+))"));
+    static const QRegularExpression wlDispRe(QStringLiteral(R"(wayland display '(gamescope-\d+)')"));
 
     m_pendingLineBuf.append(text);
     const QStringList lines = m_pendingLineBuf.split(QLatin1Char('\n'));
@@ -455,6 +551,21 @@ void ProtonBridgeBackend::appendLog(const QString &text, bool parseStream) {
             const auto xm = xwDispRe.match(trimmed);
             if (xm.hasMatch()) {
                 m_activeDisplay = xm.captured(1);
+            }
+        }
+
+        if (m_gamescopeWaylandDisplay.isEmpty() && m_useHeadlessGamescope) {
+            const auto wm = wlDispRe.match(trimmed);
+            if (wm.hasMatch()) {
+                m_gamescopeWaylandDisplay = wm.captured(1);
+                if (!m_inputBridge.connectToGamescopeDisplay(m_gamescopeWaylandDisplay, m_targetSize)) {
+                    const QString gsDisp = m_gamescopeWaylandDisplay;
+                    QTimer::singleShot(350, this, [this, gsDisp]() {
+                        if (!m_stopping && m_gamescopeWaylandDisplay == gsDisp && !m_inputBridge.isReady()) {
+                            m_inputBridge.connectToGamescopeDisplay(gsDisp, m_targetSize);
+                        }
+                    });
+                }
             }
         }
 
@@ -888,6 +999,8 @@ void ProtonBridgeBackend::stop() {
     m_propsFlushTimer->stop();
     m_pwCapturer.stop();
     m_x11Capturer.disconnect();
+    m_inputBridge.disconnect();
+    m_gamescopeWaylandDisplay.clear();
     QFile::remove(m_displayHandshakeFile);
     QFile::remove(m_cmdQueueFile);
     QFile::remove(m_propsTempFile);
@@ -975,6 +1088,19 @@ void ProtonBridgeBackend::setFlipHorizontal(bool flip) {
     if (m_canvas) {
         m_canvas->setFlipHorizontal(flip);
     }
+}
+
+void ProtonBridgeBackend::setInteractive(bool interactive) {
+    if (m_canvas) {
+        m_canvas->setMouseTracking(interactive);
+        m_canvas->setFocusPolicy(interactive ? Qt::StrongFocus : Qt::NoFocus);
+    }
+}
+
+void ProtonBridgeBackend::injectTestClickNormalized(double nx, double ny) {
+    m_inputBridge.sendPointerMoveNormalized(nx, ny);
+    m_inputBridge.sendMouseButton(0x110, true);
+    m_inputBridge.sendMouseButton(0x110, false);
 }
 
 QJsonObject ProtonBridgeBackend::flattenPropertiesForCli(const QJsonObject &props) {

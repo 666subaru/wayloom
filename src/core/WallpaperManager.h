@@ -54,6 +54,7 @@ public:
     void setFpsLimit(const QString &screenName, int fps);
     void setPlaybackSpeed(const QString &screenName, double speed);
     void setFlipHorizontal(const QString &screenName, bool flip);
+    void setInteractive(const QString &screenName, bool interactive);
     void applyCustomProperties(const QString &screenName, const QString &itemKey, const QJsonObject &props);
 
     // Playlist engine

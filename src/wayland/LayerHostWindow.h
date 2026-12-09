@@ -17,6 +17,11 @@ public:
     void setContentWidget(QWidget *content);
     void clearContentWidget();
     void presentOnBackground();
+    void setInteractive(bool interactive);
+    bool isInteractive() const { return m_interactive; }
+
+Q_SIGNALS:
+    void exitInteractiveRequested();
 
 protected:
     void showEvent(QShowEvent *event) override;
@@ -30,6 +35,7 @@ private:
     QVBoxLayout *m_layout = nullptr;
     QWidget *m_content = nullptr;
     bool m_configured = false;
+    bool m_interactive = false;
 };
 
 } // namespace wayloom

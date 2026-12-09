@@ -1,5 +1,6 @@
 #pragma once
 
+#include "GamescopeInputBridge.h"
 #include "PipeWireFrameCapturer.h"
 #include "WallpaperBackend.h"
 #include "X11FrameCapturer.h"
@@ -28,9 +29,21 @@ public:
     void setFlipHorizontal(bool flip);
     void setOverlayMessage(const QString &msg);
 
+Q_SIGNALS:
+    void pointerMoved(double nx, double ny);
+    void mouseButtonChanged(uint32_t linuxButton, bool pressed);
+    void wheelScrolled(int dx, int dy);
+    void keyStateChanged(uint32_t evdevKey, bool pressed);
+
 protected:
     void initializeGL() override;
     void paintGL() override;
+    void mouseMoveEvent(QMouseEvent *event) override;
+    void mousePressEvent(QMouseEvent *event) override;
+    void mouseReleaseEvent(QMouseEvent *event) override;
+    void wheelEvent(QWheelEvent *event) override;
+    void keyPressEvent(QKeyEvent *event) override;
+    void keyReleaseEvent(QKeyEvent *event) override;
 
 private:
     QMutex m_mutex;
@@ -69,7 +82,13 @@ public:
     void setFpsLimit(int fps) override;
     void setPlaybackSpeed(double speed) override;
     void setFlipHorizontal(bool flip) override;
+    void setInteractive(bool interactive) override;
     void applyCustomProperties(const QJsonObject &props) override;
+
+    // For automated verification / external cursor forwarding
+    void injectTestKey(uint32_t evdevKey, bool pressed) { m_inputBridge.sendKey(evdevKey, pressed); }
+    void injectTestClickNormalized(double nx, double ny);
+    bool isInputBridgeReady() const { return m_inputBridge.isReady(); }
 
     CapturedFrame latestFrameSnapshot() const;
 
@@ -110,6 +129,8 @@ private:
     ProtonGlCanvas *m_canvas = nullptr;
     X11FrameCapturer m_x11Capturer;
     PipeWireFrameCapturer m_pwCapturer;
+    GamescopeInputBridge m_inputBridge;
+    QString m_gamescopeWaylandDisplay;
     CapturedFrame m_frameBuffer;
     mutable QMutex m_snapshotMutex;
     CapturedFrame m_lastSnapshot;

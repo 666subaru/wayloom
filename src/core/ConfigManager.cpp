@@ -144,6 +144,7 @@ AppConfig ConfigManager::load() {
         sc.fpsLimit = s.value(QStringLiteral("fpsLimit")).toInt(60);
         sc.playbackSpeed = s.value(QStringLiteral("playbackSpeed")).toDouble(1.0);
         sc.flipHorizontal = s.value(QStringLiteral("flipHorizontal")).toBool(false);
+        sc.interactive = s.value(QStringLiteral("interactive")).toBool(false);
         cfg.screens.insert(it.key(), sc);
     }
 
@@ -221,6 +222,7 @@ bool ConfigManager::save(const AppConfig &config) {
         s.insert(QStringLiteral("fpsLimit"), sc.fpsLimit);
         s.insert(QStringLiteral("playbackSpeed"), sc.playbackSpeed);
         s.insert(QStringLiteral("flipHorizontal"), sc.flipHorizontal);
+        s.insert(QStringLiteral("interactive"), sc.interactive);
         screensObj.insert(it.key(), s);
     }
     root.insert(QStringLiteral("screens"), screensObj);

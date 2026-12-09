@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Wayloom VERSION 0.3.1 LANGUAGES CXX)
+project(Wayloom VERSION 0.3.2 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -28,6 +28,7 @@ find_package(OpenGL REQUIRED)
 pkg_check_modules(MPV REQUIRED IMPORTED_TARGET mpv)
 pkg_check_modules(X11 REQUIRED IMPORTED_TARGET x11 xext xcomposite xfixes)
 pkg_check_modules(GST REQUIRED IMPORTED_TARGET gstreamer-1.0 gstreamer-app-1.0 gstreamer-video-1.0)
+pkg_check_modules(LIBEI IMPORTED_TARGET libei-1.0)
 
 add_executable(wayloom
     src/main.cpp
@@ -58,6 +59,8 @@ add_executable(wayloom
     src/backends/X11FrameCapturer.cpp
     src/backends/PipeWireFrameCapturer.h
     src/backends/PipeWireFrameCapturer.cpp
+    src/backends/GamescopeInputBridge.h
+    src/backends/GamescopeInputBridge.cpp
     src/backends/ProtonBridgeBackend.h
     src/backends/ProtonBridgeBackend.cpp
     src/backends/NativeSceneBackend.h
@@ -98,6 +101,11 @@ target_link_libraries(wayloom PRIVATE
     PkgConfig::X11
     PkgConfig::GST
 )
+
+if(LIBEI_FOUND)
+    target_compile_definitions(wayloom PRIVATE WAYLOOM_HAS_LIBEI=1)
+    target_link_libraries(wayloom PRIVATE PkgConfig::LIBEI)
+endif()
 
 target_compile_options(wayloom PRIVATE
     -Wall

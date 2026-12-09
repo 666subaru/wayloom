@@ -29,6 +29,7 @@ public:
     virtual void setFpsLimit(int fps) { Q_UNUSED(fps); }
     virtual void setPlaybackSpeed(double speed) { Q_UNUSED(speed); }
     virtual void setFlipHorizontal(bool flip) { Q_UNUSED(flip); }
+    virtual void setInteractive(bool interactive) { Q_UNUSED(interactive); }
     virtual void applyCustomProperties(const QJsonObject &props) { Q_UNUSED(props); }
 
 Q_SIGNALS:

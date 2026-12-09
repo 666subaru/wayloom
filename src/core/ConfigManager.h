@@ -20,6 +20,7 @@ struct ScreenWallpaperConfig {
     int fpsLimit = 60;
     double playbackSpeed = 1.0;
     bool flipHorizontal = false;
+    bool interactive = false;
 };
 
 struct FilterPreferences {

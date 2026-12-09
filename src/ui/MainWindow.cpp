@@ -684,6 +684,16 @@ void MainWindow::setupUi() {
         if (auto *scr = selectedScreen()) m_manager->setFlipHorizontal(scr->name(), flip);
     });
 
+    m_interactiveCheck = new QCheckBox(detailInner);
+    m_interactiveCheck->setChecked(false);
+    connect(m_interactiveCheck, &QCheckBox::toggled, this, [this](bool interactive) {
+        if (m_trayInteractiveAct) {
+            const QSignalBlocker blk(m_trayInteractiveAct);
+            m_trayInteractiveAct->setChecked(interactive);
+        }
+        if (auto *scr = selectedScreen()) m_manager->setInteractive(scr->name(), interactive);
+    });
+
     m_muteCheck = new QCheckBox(detailInner);
     m_muteCheck->setChecked(false);
     connect(m_muteCheck, &QCheckBox::toggled, this, [this](bool muted) {
@@ -714,6 +724,7 @@ void MainWindow::setupUi() {
     propForm->addRow(m_fpsRowLbl, m_fpsSpin);
     propForm->addRow(m_speedRowLbl, speedRow);
     propForm->addRow(QString(), m_flipCheck);
+    propForm->addRow(QString(), m_interactiveCheck);
     propForm->addRow(QString(), m_muteCheck);
     propForm->addRow(m_volRowLbl, volRow);
     dLayout->addLayout(propForm);
@@ -901,12 +912,14 @@ void MainWindow::retranslateUi() {
     m_favBtn->setText(L("btn.fav_add"));
     m_openDirBtn->setText(L("btn.open_dir"));
     m_flipCheck->setText(L("prop.flip"));
+    if (m_interactiveCheck) m_interactiveCheck->setText(L("prop.interactive"));
     m_muteCheck->setText(L("prop.mute"));
     m_resetPropsBtn->setText(L("prop.reset_props"));
     m_pauseBtn->setText(m_allPaused ? L("btn.resume") : L("btn.pause"));
     m_stopBtn->setText(L("btn.stop_screen"));
 
     if (m_trayShowAct) m_trayShowAct->setText(L("tray.show"));
+    if (m_trayInteractiveAct) m_trayInteractiveAct->setText(L("tray.interactive"));
     if (m_trayNextAct) m_trayNextAct->setText(L("tray.next"));
     if (m_trayPauseAct) m_trayPauseAct->setText(L("tray.pause"));
     if (m_trayStopAct) m_trayStopAct->setText(L("tray.stop"));
@@ -951,6 +964,17 @@ void MainWindow::setupTrayIcon() {
         showNormal();
         raise();
         activateWindow();
+    });
+
+    m_trayInteractiveAct = menu->addAction(L("tray.interactive"));
+    m_trayInteractiveAct->setCheckable(true);
+    m_trayInteractiveAct->setChecked(m_interactiveCheck && m_interactiveCheck->isChecked());
+    connect(m_trayInteractiveAct, &QAction::toggled, this, [this](bool interactive) {
+        if (m_interactiveCheck) {
+            const QSignalBlocker blk(m_interactiveCheck);
+            m_interactiveCheck->setChecked(interactive);
+        }
+        if (auto *scr = selectedScreen()) m_manager->setInteractive(scr->name(), interactive);
     });
 
     m_trayNextAct = menu->addAction(L("tray.next"));
@@ -1007,7 +1031,8 @@ void MainWindow::populateScreens() {
     if (m_manager && m_manager->config().screens.contains(scrName)) {
         const ScreenWallpaperConfig &sc = m_manager->config().screens.value(scrName);
         QSignalBlocker b1(m_scaleCombo), b2(m_backendCombo), b3(m_fpsSpin),
-                       b4(m_speedSlider), b5(m_flipCheck), b6(m_muteCheck), b7(m_volumeSlider);
+                       b4(m_speedSlider), b5(m_flipCheck), b6(m_muteCheck), b7(m_volumeSlider),
+                       b8(m_interactiveCheck);
         int sIdx = m_scaleCombo->findData(static_cast<int>(sc.scaleMode));
         if (sIdx >= 0) m_scaleCombo->setCurrentIndex(sIdx);
         int bIdx = m_backendCombo->findData(static_cast<int>(sc.backendMode));
@@ -1017,6 +1042,11 @@ void MainWindow::populateScreens() {
         m_speedSlider->setValue(sp);
         m_speedValueLbl->setText(QString::number(sp) + QLatin1Char('%'));
         m_flipCheck->setChecked(sc.flipHorizontal);
+        if (m_interactiveCheck) m_interactiveCheck->setChecked(sc.interactive);
+        if (m_trayInteractiveAct) {
+            const QSignalBlocker tb(m_trayInteractiveAct);
+            m_trayInteractiveAct->setChecked(sc.interactive);
+        }
         m_muteCheck->setChecked(sc.muted);
         const int vol = qBound(0, sc.volume, 100);
         m_volumeSlider->setValue(vol);
@@ -1726,6 +1756,7 @@ ScreenWallpaperConfig MainWindow::currentScreenConfig() const {
     cfg.volume = m_volumeSlider->value();
     cfg.playbackSpeed = m_speedSlider->value() / 100.0;
     cfg.flipHorizontal = m_flipCheck->isChecked();
+    cfg.interactive = m_interactiveCheck && m_interactiveCheck->isChecked();
     return cfg;
 }
 

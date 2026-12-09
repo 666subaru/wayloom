@@ -161,6 +161,7 @@ private:
     QSlider *m_speedSlider = nullptr;
     QLabel *m_speedValueLbl = nullptr;
     QCheckBox *m_flipCheck = nullptr;
+    QCheckBox *m_interactiveCheck = nullptr;
     QCheckBox *m_muteCheck = nullptr;
     QSlider *m_volumeSlider = nullptr;
     QLabel *m_volValueLbl = nullptr;
@@ -180,6 +181,7 @@ private:
 
     QSystemTrayIcon *m_trayIcon = nullptr;
     QAction *m_trayShowAct = nullptr;
+    QAction *m_trayInteractiveAct = nullptr;
     QAction *m_trayNextAct = nullptr;
     QAction *m_trayPauseAct = nullptr;
     QAction *m_trayStopAct = nullptr;
