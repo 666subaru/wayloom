@@ -1,0 +1,1846 @@
+#include "MainWindow.h"
+#include "core/HostEnv.h"
+
+#include "core/I18n.h"
+#include "core/WorkshopScanner.h"
+#include "ui/SettingsDialog.h"
+
+#include <QAction>
+#include <QApplication>
+#include <QClipboard>
+#include <QCloseEvent>
+#include <QCollator>
+#include <QColorDialog>
+#include <QDesktopServices>
+#include <QEasingCurve>
+#include <QFileDialog>
+#include <QFileInfo>
+#include <QFrame>
+#include <QGuiApplication>
+#include <QHBoxLayout>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QMap>
+#include <QMenu>
+#include <QPixmap>
+#include <QRegularExpression>
+#include <QScrollBar>
+#include <QSignalBlocker>
+#include <QStatusBar>
+#include <QStyle>
+#include <QTimer>
+#include <QUrl>
+#include <cmath>
+#include <memory>
+
+namespace wayloom {
+
+namespace {
+QLabel *makeSectionTitle(const QString &text, QWidget *parent) {
+    auto *lbl = new QLabel(text, parent);
+    lbl->setStyleSheet(QStringLiteral(
+        "color:#7fa3c2; font-size:10px; font-weight:700; text-transform:uppercase; "
+        "letter-spacing:0.6px; padding-top:8px; padding-bottom:3px; border-bottom:1px solid #232d3b;"
+    ));
+    return lbl;
+}
+
+QColor parseWeColor(const QString &str) {
+    const QStringList parts = str.split(QLatin1Char(' '), Qt::SkipEmptyParts);
+    if (parts.size() >= 3) {
+        return QColor::fromRgbF(
+            qBound(0.0, parts[0].toDouble(), 1.0),
+            qBound(0.0, parts[1].toDouble(), 1.0),
+            qBound(0.0, parts[2].toDouble(), 1.0)
+        );
+    }
+    return QColor(56, 189, 248);
+}
+
+QString formatWeColor(const QColor &c) {
+    return QStringLiteral("%1 %2 %3")
+        .arg(c.redF(), 0, 'f', 3)
+        .arg(c.greenF(), 0, 'f', 3)
+        .arg(c.blueF(), 0, 'f', 3);
+}
+
+QString sanitizeWeRichText(const QString &raw) {
+    // Allow ONLY safe, attribute-free formatting tags (blocks <img>, <a>, CSS, remote tracking)
+    QString out = raw;
+    // Normalize common safe tags into temporary tokens before HTML-escaping everything else
+    static const QList<QPair<QRegularExpression, QString>> safeTags = {
+        {QRegularExpression(QStringLiteral(R"(<\s*br\s*/?\s*>)"), QRegularExpression::CaseInsensitiveOption), QStringLiteral("\x01BR\x02")},
+        {QRegularExpression(QStringLiteral(R"(<\s*small\s*>)"), QRegularExpression::CaseInsensitiveOption), QStringLiteral("\x01SMALL\x02")},
+        {QRegularExpression(QStringLiteral(R"(<\s*/\s*small\s*>)"), QRegularExpression::CaseInsensitiveOption), QStringLiteral("\x01/SMALL\x02")},
+        {QRegularExpression(QStringLiteral(R"(<\s*b\s*>)"), QRegularExpression::CaseInsensitiveOption), QStringLiteral("\x01B\x02")},
+        {QRegularExpression(QStringLiteral(R"(<\s*/\s*b\s*>)"), QRegularExpression::CaseInsensitiveOption), QStringLiteral("\x01/B\x02")},
+        {QRegularExpression(QStringLiteral(R"(<\s*i\s*>)"), QRegularExpression::CaseInsensitiveOption), QStringLiteral("\x01I\x02")},
+        {QRegularExpression(QStringLiteral(R"(<\s*/\s*i\s*>)"), QRegularExpression::CaseInsensitiveOption), QStringLiteral("\x01/I\x02")},
+        {QRegularExpression(QStringLiteral(R"(<\s*u\s*>)"), QRegularExpression::CaseInsensitiveOption), QStringLiteral("\x01U\x02")},
+        {QRegularExpression(QStringLiteral(R"(<\s*/\s*u\s*>)"), QRegularExpression::CaseInsensitiveOption), QStringLiteral("\x01/U\x02")},
+    };
+    out.remove(QRegularExpression(QStringLiteral(R"([\x01\x02])")));
+    for (const auto &rule : safeTags) {
+        out.replace(rule.first, rule.second);
+    }
+    // Strip any remaining unsafe HTML tags (e.g. <img>, <a>, <style>, <script>)
+    out.remove(QRegularExpression(QStringLiteral("<[^>]*>")));
+    // Decode standard entities once, then re-escape safely
+    out.replace(QStringLiteral("&lt;"), QStringLiteral("<"));
+    out.replace(QStringLiteral("&gt;"), QStringLiteral(">"));
+    out.replace(QStringLiteral("&amp;"), QStringLiteral("&"));
+    out = out.toHtmlEscaped();
+    // Restore whitelisted tags
+    out.replace(QStringLiteral("\x01BR\x02"), QStringLiteral("<br/>"));
+    out.replace(QStringLiteral("\x01SMALL\x02"), QStringLiteral("<small>"));
+    out.replace(QStringLiteral("\x01/SMALL\x02"), QStringLiteral("</small>"));
+    out.replace(QStringLiteral("\x01B\x02"), QStringLiteral("<b>"));
+    out.replace(QStringLiteral("\x01/B\x02"), QStringLiteral("</b>"));
+    out.replace(QStringLiteral("\x01I\x02"), QStringLiteral("<i>"));
+    out.replace(QStringLiteral("\x01/I\x02"), QStringLiteral("</i>"));
+    out.replace(QStringLiteral("\x01U\x02"), QStringLiteral("<u>"));
+    out.replace(QStringLiteral("\x01/U\x02"), QStringLiteral("</u>"));
+    return out;
+}
+
+bool evalWeConditionAtom(QString atom, const QJsonObject &values) {
+    atom = atom.trimmed();
+    if (atom.isEmpty()) return true;
+    while (atom.startsWith(QLatin1Char('(')) && atom.endsWith(QLatin1Char(')'))) {
+        atom = atom.mid(1, atom.size() - 2).trimmed();
+    }
+
+    auto resolvePropVal = [&](const QString &lhs) -> QJsonValue {
+        QString k = lhs.trimmed();
+        if (k.endsWith(QStringLiteral(".value"))) {
+            k.chop(6);
+        }
+        return values.value(k);
+    };
+
+    static const QRegularExpression cmpRe(QStringLiteral(R"(^([A-Za-z0-9_]+(?:\.value)?)\s*(==|!=|>=|<=|>|<)\s*(.+)$)"));
+    const auto m = cmpRe.match(atom);
+    if (m.hasMatch()) {
+        const QJsonValue lhs = resolvePropVal(m.captured(1));
+        const QString op = m.captured(2);
+        QString rhs = m.captured(3).trimmed();
+        if ((rhs.startsWith(QLatin1Char('"')) && rhs.endsWith(QLatin1Char('"'))) ||
+            (rhs.startsWith(QLatin1Char('\'')) && rhs.endsWith(QLatin1Char('\'')))) {
+            rhs = rhs.mid(1, rhs.size() - 2);
+        }
+        if (rhs == QLatin1String("true") || rhs == QLatin1String("false")) {
+            const bool rb = (rhs == QLatin1String("true"));
+            const bool lb = lhs.isBool() ? lhs.toBool() : (lhs.toDouble() != 0.0);
+            return (op == QLatin1String("==")) ? (lb == rb) : (lb != rb);
+        }
+        bool numOk = false;
+        const double rn = rhs.toDouble(&numOk);
+        if (numOk && (lhs.isDouble() || lhs.isBool())) {
+            const double ln = lhs.isBool() ? (lhs.toBool() ? 1.0 : 0.0) : lhs.toDouble();
+            if (op == QLatin1String("==")) return qAbs(ln - rn) < 1e-6;
+            if (op == QLatin1String("!=")) return qAbs(ln - rn) >= 1e-6;
+            if (op == QLatin1String(">"))  return ln > rn;
+            if (op == QLatin1String(">=")) return ln >= rn;
+            if (op == QLatin1String("<"))  return ln < rn;
+            if (op == QLatin1String("<=")) return ln <= rn;
+        }
+        const QString ls = lhs.isString() ? lhs.toString() : lhs.toVariant().toString();
+        if (op == QLatin1String("==")) return ls == rhs;
+        if (op == QLatin1String("!=")) return ls != rhs;
+        return true;
+    }
+
+    bool negate = false;
+    if (atom.startsWith(QLatin1Char('!'))) {
+        negate = true;
+        atom = atom.mid(1).trimmed();
+    }
+    const QJsonValue v = resolvePropVal(atom);
+    bool truthy = false;
+    if (v.isBool()) truthy = v.toBool();
+    else if (v.isDouble()) truthy = qAbs(v.toDouble()) > 1e-9;
+    else if (v.isString()) truthy = !v.toString().isEmpty() && v.toString() != QLatin1String("0") && v.toString() != QLatin1String("false");
+    return negate ? !truthy : truthy;
+}
+
+bool evaluateWeCondition(const QString &expr, const QJsonObject &values) {
+    const QString trimmed = expr.trimmed();
+    if (trimmed.isEmpty()) return true;
+    const QStringList orParts = trimmed.split(QStringLiteral("||"), Qt::SkipEmptyParts);
+    for (const QString &orPart : orParts) {
+        bool andOk = true;
+        const QStringList andParts = orPart.split(QStringLiteral("&&"), Qt::SkipEmptyParts);
+        for (const QString &atom : andParts) {
+            if (!evalWeConditionAtom(atom, values)) {
+                andOk = false;
+                break;
+            }
+        }
+        if (andOk) return true;
+    }
+    return false;
+}
+} // namespace
+
+MainWindow::MainWindow(WallpaperManager *manager, QWidget *parent)
+    : QMainWindow(parent)
+    , m_manager(manager) {
+    setWindowTitle(QStringLiteral("Wayloom 0.3 — Hybrid Wayland Wallpaper Player"));
+    setWindowIcon(QIcon(QStringLiteral(":/icons/wayloom.png")));
+    resize(1320, 820);
+    setMinimumSize(980, 620);
+
+    setupUi();
+    setupTrayIcon();
+    setupWorkshopWatcher();
+    populateScreens();
+    loadFilterUiFromConfig();
+    retranslateUi();
+    refreshLibrary();
+
+    connect(m_manager, &WallpaperManager::statusChanged, this, [this](const QString &msg) {
+        statusBar()->showMessage(msg, 8000);
+    });
+    connect(m_manager, &WallpaperManager::errorOccurred, this, [this](const QString &err) {
+        statusBar()->showMessage(QStringLiteral("Hata: ") + err, 10000);
+    });
+    connect(qApp, &QGuiApplication::screenAdded, this, &MainWindow::populateScreens);
+    connect(qApp, &QGuiApplication::screenRemoved, this, &MainWindow::populateScreens);
+}
+
+QString MainWindow::itemKey(const WallpaperItem &item) const {
+    return !item.dirPath.isEmpty() ? item.dirPath : item.filePath;
+}
+
+void MainWindow::setupUi() {
+    // Original Wayloom Obsidian + Aurora-Cyan Desktop Identity
+    setStyleSheet(QStringLiteral(R"qss(
+        QMainWindow { background:#10141b; color:#dce6f0; }
+        QWidget { color:#dce6f0; font-family: "Noto Sans", "Inter", sans-serif; font-size:12px; }
+
+        QFrame#TopHeader { background:#151b24; border-bottom:1px solid #242f3e; }
+        QPushButton#NavTab {
+            background:transparent; border:none; border-bottom:2px solid transparent;
+            padding:11px 16px; color:#8b9bb0; font-weight:600; font-size:12px;
+        }
+        QPushButton#NavTab:hover { color:#f1f5f9; background:#1c2430; }
+        QPushButton#NavTab[active="true"] {
+            color:#ffffff; background:#1a2330; border-bottom:2px solid #38bdf8;
+        }
+
+        QPushButton {
+            background:#1e2633; border:1px solid #2e3b4e; border-radius:4px;
+            padding:6px 12px; color:#e2eaf2; font-weight:600;
+        }
+        QPushButton:hover { background:#273345; border-color:#38bdf8; }
+        QPushButton:pressed { background:#161d28; }
+        QPushButton:disabled { color:#556375; background:#161c25; border-color:#222b38; }
+
+        QPushButton#PrimaryBtn {
+            background:#0284c7; border:1px solid #38bdf8; color:#ffffff; padding:8px 14px;
+        }
+        QPushButton#PrimaryBtn:hover { background:#0ea5e9; }
+        QPushButton#PrimaryBtn:pressed { background:#0369a1; }
+        QPushButton#PrimaryBtn:disabled { background:#1b2c3b; border-color:#263c4f; color:#647c92; }
+
+        QPushButton#DangerBtn {
+            background:#381c22; border:1px solid #6b2b36; color:#fda4af;
+        }
+        QPushButton#DangerBtn:hover { background:#4c222b; border-color:#fb7185; }
+
+        QLineEdit, QComboBox, QSpinBox {
+            background:#0d1117; border:1px solid #263140; border-radius:4px;
+            padding:5px 8px; color:#e6eff7;
+        }
+        QLineEdit:focus, QComboBox:focus, QSpinBox:focus { border-color:#38bdf8; }
+
+        QCheckBox { spacing:7px; padding:2px 0; color:#cbd7e3; }
+        QCheckBox::indicator {
+            width:14px; height:14px; border:1px solid #3e4e63; border-radius:3px; background:#0d1117;
+        }
+        QCheckBox::indicator:hover { border-color:#38bdf8; }
+        QCheckBox::indicator:checked {
+            background:#0284c7; border-color:#38bdf8;
+            image: url(:/icons/check.png);
+        }
+
+        QScrollArea { border:none; background:transparent; }
+        QScrollArea#FilterPanel { background:#151b23; border-right:1px solid #232d3b; }
+        QScrollArea#GridScroll { background:#0e1218; }
+        QFrame#DetailPane { background:#151b23; border-left:1px solid #232d3b; }
+
+        QSlider::groove:horizontal { height:4px; background:#253040; border-radius:2px; }
+        QSlider::sub-page:horizontal { background:#38bdf8; border-radius:2px; }
+        QSlider::handle:horizontal {
+            background:#e2f1fc; width:12px; height:12px; margin:-4px 0; border-radius:6px;
+        }
+
+        QStatusBar { background:#131820; border-top:1px solid #232d3b; color:#8a9cb0; font-size:11px; }
+    )qss"));
+
+    auto *central = new QWidget(this);
+    auto *rootLayout = new QVBoxLayout(central);
+    rootLayout->setContentsMargins(0, 0, 0, 0);
+    rootLayout->setSpacing(0);
+
+    // ================= TOP HEADER BAR =================
+    auto *header = new QFrame(this);
+    header->setObjectName(QStringLiteral("TopHeader"));
+    header->setFixedHeight(46);
+    auto *headerLayout = new QHBoxLayout(header);
+    headerLayout->setContentsMargins(10, 0, 10, 0);
+    headerLayout->setSpacing(6);
+
+    // Brand Mascot Icon + Name
+    auto *logoIcon = new QLabel(header);
+    logoIcon->setPixmap(QPixmap(QStringLiteral(":/icons/wayloom.png")).scaled(28, 28, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    auto *brandLbl = new QLabel(QStringLiteral("Wayloom"), header);
+    brandLbl->setStyleSheet(QStringLiteral("font-size:14px; font-weight:800; color:#e0f2fe; padding-right:10px;"));
+    headerLayout->addWidget(logoIcon);
+    headerLayout->addWidget(brandLbl);
+
+    m_installedTabBtn = new QPushButton(header);
+    m_installedTabBtn->setObjectName(QStringLiteral("NavTab"));
+    m_installedTabBtn->setProperty("active", true);
+
+    m_favoritesTabBtn = new QPushButton(header);
+    m_favoritesTabBtn->setObjectName(QStringLiteral("NavTab"));
+    m_favoritesTabBtn->setProperty("active", false);
+
+    m_workshopTabBtn = new QPushButton(header);
+    m_workshopTabBtn->setObjectName(QStringLiteral("NavTab"));
+    m_workshopTabBtn->setProperty("active", false);
+
+    connect(m_installedTabBtn, &QPushButton::clicked, this, [this]() { switchPage(0); });
+    connect(m_favoritesTabBtn, &QPushButton::clicked, this, [this]() { switchPage(1); });
+    connect(m_workshopTabBtn, &QPushButton::clicked, this, [this]() { switchPage(2); });
+
+    headerLayout->addWidget(m_installedTabBtn);
+    headerLayout->addWidget(m_favoritesTabBtn);
+    headerLayout->addWidget(m_workshopTabBtn);
+    headerLayout->addStretch(1);
+
+    m_screenLabel = new QLabel(header);
+    m_screenLabel->setStyleSheet(QStringLiteral("color:#8a9cb0; padding-left:6px;"));
+    m_screenCombo = new QComboBox(header);
+    m_screenCombo->setMinimumWidth(175);
+    connect(m_screenCombo, &QComboBox::currentIndexChanged, this, [this]() {
+        if (m_playlistBar) {
+            m_playlistBar->setActiveScreenName(m_screenCombo->currentData().toString());
+        }
+    });
+
+    m_addFolderBtn = new QPushButton(header);
+    connect(m_addFolderBtn, &QPushButton::clicked, this, &MainWindow::onAddCustomFolder);
+
+    m_refreshBtn = new QPushButton(header);
+    connect(m_refreshBtn, &QPushButton::clicked, this, &MainWindow::refreshLibrary);
+
+    m_settingsBtn = new QPushButton(header);
+    connect(m_settingsBtn, &QPushButton::clicked, this, &MainWindow::onOpenSettings);
+
+    headerLayout->addWidget(m_screenLabel);
+    headerLayout->addWidget(m_screenCombo);
+    headerLayout->addWidget(m_addFolderBtn);
+    headerLayout->addWidget(m_refreshBtn);
+    headerLayout->addWidget(m_settingsBtn);
+
+    rootLayout->addWidget(header);
+
+    // ================= MAIN STACK (LIBRARY + WORKSHOP) =================
+    m_mainStack = new QStackedWidget(this);
+
+    // --- Page 0: Library 3-zone body ---
+    auto *libraryPage = new QWidget(m_mainStack);
+    auto *bodyLayout = new QHBoxLayout(libraryPage);
+    bodyLayout->setContentsMargins(0, 0, 0, 0);
+    bodyLayout->setSpacing(0);
+
+    // LEFT: Animated Collapsible Filter Sidebar
+    m_filterPanel = new QScrollArea(libraryPage);
+    m_filterPanel->setObjectName(QStringLiteral("FilterPanel"));
+    m_filterPanel->setWidgetResizable(true);
+    m_filterPanel->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    m_filterPanel->setMinimumWidth(248);
+    m_filterPanel->setMaximumWidth(248);
+
+    m_filterSlideAnim = new QPropertyAnimation(m_filterPanel, "maximumWidth", this);
+    m_filterSlideAnim->setDuration(180);
+    m_filterSlideAnim->setEasingCurve(QEasingCurve::OutCubic);
+    connect(m_filterSlideAnim, &QPropertyAnimation::finished, this, [this]() {
+        if (m_toggleFilterBtn->isChecked()) {
+            m_filterPanel->setMinimumWidth(248);
+        }
+        // Defer rebuild until after Qt applies the updated sidebar layout width
+        QTimer::singleShot(0, this, &MainWindow::rebuildGrid);
+    });
+
+    m_resizeTimer = new QTimer(this);
+    m_resizeTimer->setSingleShot(true);
+    m_resizeTimer->setInterval(120);
+    connect(m_resizeTimer, &QTimer::timeout, this, [this]() {
+        if (m_currentTab != 2) rebuildGrid();
+    });
+
+    auto *filterContent = new QWidget(m_filterPanel);
+    filterContent->setObjectName(QStringLiteral("FilterContent"));
+    filterContent->setStyleSheet(QStringLiteral("#FilterContent { background:#151b23; }"));
+    auto *fLayout = new QVBoxLayout(filterContent);
+    fLayout->setContentsMargins(10, 10, 10, 14);
+    fLayout->setSpacing(6);
+
+    m_resetFiltersBtn = new QPushButton(filterContent);
+    connect(m_resetFiltersBtn, &QPushButton::clicked, this, &MainWindow::onResetFilters);
+    fLayout->addWidget(m_resetFiltersBtn);
+
+    m_ageSectionLbl = makeSectionTitle(QStringLiteral("Age"), filterContent);
+    fLayout->addWidget(m_ageSectionLbl);
+    m_rateEveryoneCheck = new QCheckBox(filterContent);
+    m_rateQuestionableCheck = new QCheckBox(filterContent);
+    m_rateMatureCheck = new QCheckBox(filterContent);
+    connect(m_rateEveryoneCheck, &QCheckBox::toggled, this, &MainWindow::onFilterChanged);
+    connect(m_rateQuestionableCheck, &QCheckBox::toggled, this, &MainWindow::onFilterChanged);
+    connect(m_rateMatureCheck, &QCheckBox::toggled, this, &MainWindow::onFilterChanged);
+    fLayout->addWidget(m_rateEveryoneCheck);
+    fLayout->addWidget(m_rateQuestionableCheck);
+    fLayout->addWidget(m_rateMatureCheck);
+
+    m_typeSectionLbl = makeSectionTitle(QStringLiteral("Type"), filterContent);
+    fLayout->addWidget(m_typeSectionLbl);
+    m_typeSceneCheck = new QCheckBox(filterContent);
+    m_typeVideoCheck = new QCheckBox(filterContent);
+    m_typeWebCheck = new QCheckBox(filterContent);
+    m_typeAppCheck = new QCheckBox(filterContent);
+    connect(m_typeSceneCheck, &QCheckBox::toggled, this, &MainWindow::onFilterChanged);
+    connect(m_typeVideoCheck, &QCheckBox::toggled, this, &MainWindow::onFilterChanged);
+    connect(m_typeWebCheck, &QCheckBox::toggled, this, &MainWindow::onFilterChanged);
+    connect(m_typeAppCheck, &QCheckBox::toggled, this, &MainWindow::onFilterChanged);
+    fLayout->addWidget(m_typeSceneCheck);
+    fLayout->addWidget(m_typeVideoCheck);
+    fLayout->addWidget(m_typeWebCheck);
+    fLayout->addWidget(m_typeAppCheck);
+
+    m_srcSectionLbl = makeSectionTitle(QStringLiteral("Source"), filterContent);
+    fLayout->addWidget(m_srcSectionLbl);
+    m_srcWorkshopCheck = new QCheckBox(filterContent);
+    m_srcDefaultCheck = new QCheckBox(filterContent);
+    m_srcLocalCheck = new QCheckBox(filterContent);
+    connect(m_srcWorkshopCheck, &QCheckBox::toggled, this, &MainWindow::onFilterChanged);
+    connect(m_srcDefaultCheck, &QCheckBox::toggled, this, &MainWindow::onFilterChanged);
+    connect(m_srcLocalCheck, &QCheckBox::toggled, this, &MainWindow::onFilterChanged);
+    fLayout->addWidget(m_srcWorkshopCheck);
+    fLayout->addWidget(m_srcDefaultCheck);
+    fLayout->addWidget(m_srcLocalCheck);
+
+    m_tagsSectionLbl = makeSectionTitle(QStringLiteral("Tags"), filterContent);
+    fLayout->addWidget(m_tagsSectionLbl);
+
+    auto *tagsBtnRow = new QHBoxLayout();
+    tagsBtnRow->setContentsMargins(0, 2, 0, 4);
+    tagsBtnRow->setSpacing(6);
+    m_tagsAllBtn = new QPushButton(filterContent);
+    m_tagsAllBtn->setFixedHeight(24);
+    m_tagsAllBtn->setStyleSheet(QStringLiteral(
+        "QPushButton { background:#1c2532; border:1px solid #2b384a; border-radius:4px; "
+        "padding:2px 8px; font-size:11px; color:#d4e2f2; }"
+        "QPushButton:hover { border-color:#38bdf8; color:#ffffff; background:#223042; }"));
+    m_tagsClearBtn = new QPushButton(filterContent);
+    m_tagsClearBtn->setFixedHeight(24);
+    m_tagsClearBtn->setStyleSheet(m_tagsAllBtn->styleSheet());
+    connect(m_tagsAllBtn, &QPushButton::clicked, this, [this]() {
+        m_selectedTags.clear();
+        for (QCheckBox *cb : m_tagChecks) {
+            const QSignalBlocker blk(cb);
+            cb->setChecked(true);
+            const QString tag = cb->property("tagName").toString();
+            if (!tag.isEmpty()) m_selectedTags.insert(tag);
+        }
+        m_currentPage = 0;
+        rebuildGrid();
+    });
+    connect(m_tagsClearBtn, &QPushButton::clicked, this, [this]() {
+        m_selectedTags.clear();
+        for (QCheckBox *cb : m_tagChecks) {
+            const QSignalBlocker blk(cb);
+            cb->setChecked(false);
+        }
+        m_currentPage = 0;
+        rebuildGrid();
+    });
+    tagsBtnRow->addWidget(m_tagsAllBtn, 1);
+    tagsBtnRow->addWidget(m_tagsClearBtn, 1);
+    fLayout->addLayout(tagsBtnRow);
+
+    m_tagsLayout = new QVBoxLayout();
+    m_tagsLayout->setContentsMargins(0, 0, 0, 0);
+    m_tagsLayout->setSpacing(2);
+    fLayout->addLayout(m_tagsLayout);
+    fLayout->addStretch(1);
+
+    m_filterPanel->setWidget(filterContent);
+    bodyLayout->addWidget(m_filterPanel);
+
+    // CENTER: Library Search/Sort Bar + Dynamic Tile Grid + Pagination Bar
+    auto *centerColumn = new QWidget(libraryPage);
+    auto *centerLayout = new QVBoxLayout(centerColumn);
+    centerLayout->setContentsMargins(0, 0, 0, 0);
+    centerLayout->setSpacing(0);
+
+    // Wallpaper Engine-style Library Top Bar (Search + Filter Toggle + Asc/Desc + Sort)
+    auto *libBar = new QFrame(centerColumn);
+    libBar->setObjectName(QStringLiteral("LibTopBar"));
+    libBar->setStyleSheet(QStringLiteral("#LibTopBar { background:#131820; border-bottom:1px solid #222c3a; }"));
+    auto *libBarLay = new QHBoxLayout(libBar);
+    libBarLay->setContentsMargins(10, 7, 10, 7);
+    libBarLay->setSpacing(8);
+
+    m_searchEdit = new QLineEdit(libBar);
+    m_searchEdit->setClearButtonEnabled(true);
+    connect(m_searchEdit, &QLineEdit::textChanged, this, [this]() {
+        m_currentPage = 0;
+        rebuildGrid();
+    });
+
+    m_toggleFilterBtn = new QPushButton(libBar);
+    m_toggleFilterBtn->setCheckable(true);
+    m_toggleFilterBtn->setChecked(true);
+    connect(m_toggleFilterBtn, &QPushButton::toggled, this, [this](bool visible) {
+        m_filterSlideAnim->stop();
+        m_filterPanel->setMinimumWidth(0);
+        m_filterSlideAnim->setStartValue(m_filterPanel->width());
+        m_filterSlideAnim->setEndValue(visible ? 248 : 0);
+        m_filterSlideAnim->start();
+    });
+
+    m_sortDirBtn = new QPushButton(QStringLiteral("▲"), libBar);
+    m_sortDirBtn->setFixedWidth(32);
+    m_sortDirBtn->setToolTip(QStringLiteral("Artan / Azalan sıralama"));
+    connect(m_sortDirBtn, &QPushButton::clicked, this, [this]() {
+        m_sortAscending = !m_sortAscending;
+        m_sortDirBtn->setText(m_sortAscending ? QStringLiteral("▲") : QStringLiteral("▼"));
+        onFilterChanged();
+    });
+
+    m_sortCombo = new QComboBox(libBar);
+    m_sortCombo->setMinimumWidth(165);
+    m_sortCombo->addItem(QStringLiteral("Name"), QStringLiteral("title"));
+    m_sortCombo->addItem(QStringLiteral("Favorites"), QStringLiteral("favorites"));
+    m_sortCombo->addItem(QStringLiteral("Size"), QStringLiteral("size"));
+    m_sortCombo->addItem(QStringLiteral("Subscribed"), QStringLiteral("subscribed"));
+    m_sortCombo->addItem(QStringLiteral("Updated"), QStringLiteral("updated"));
+    m_sortCombo->addItem(QStringLiteral("Type"), QStringLiteral("type"));
+    connect(m_sortCombo, &QComboBox::currentIndexChanged, this, &MainWindow::onFilterChanged);
+
+    libBarLay->addWidget(m_searchEdit, 1);
+    libBarLay->addWidget(m_toggleFilterBtn);
+    libBarLay->addSpacing(8);
+    libBarLay->addWidget(m_sortDirBtn);
+    libBarLay->addWidget(m_sortCombo);
+    centerLayout->addWidget(libBar);
+
+    m_gridScroll = new QScrollArea(centerColumn);
+    m_gridScroll->setObjectName(QStringLiteral("GridScroll"));
+    m_gridScroll->setWidgetResizable(true);
+    m_gridScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+
+    m_gridContainer = new QWidget(m_gridScroll);
+    m_gridContainer->setStyleSheet(QStringLiteral("background:#0e1218;"));
+    m_gridLayout = new QGridLayout(m_gridContainer);
+    m_gridLayout->setContentsMargins(10, 10, 10, 10);
+    m_gridLayout->setSpacing(8);
+    m_gridLayout->setAlignment(Qt::AlignTop | Qt::AlignLeft);
+
+    m_emptyLabel = new QLabel(m_gridContainer);
+    m_emptyLabel->setWordWrap(true);
+    m_emptyLabel->setStyleSheet(QStringLiteral("color:#748396; font-size:13px; padding:48px;"));
+    m_emptyLabel->setAlignment(Qt::AlignCenter);
+    m_emptyLabel->hide();
+
+    m_gridScroll->setWidget(m_gridContainer);
+    centerLayout->addWidget(m_gridScroll, 1);
+
+    m_paginationBar = new QWidget(centerColumn);
+    m_paginationBar->setFixedHeight(36);
+    m_paginationBar->setStyleSheet(QStringLiteral("background:#11161d; border-top:1px solid #1f2835;"));
+    m_paginationLayout = new QHBoxLayout(m_paginationBar);
+    m_paginationLayout->setContentsMargins(8, 4, 8, 4);
+    m_paginationLayout->setSpacing(4);
+    m_paginationLayout->setAlignment(Qt::AlignCenter);
+    centerLayout->addWidget(m_paginationBar);
+
+    bodyLayout->addWidget(centerColumn, 1);
+
+    // RIGHT: Detail, Standard Properties & Dynamic project.json Properties Pane
+    auto *detailFrame = new QFrame(libraryPage);
+    detailFrame->setObjectName(QStringLiteral("DetailPane"));
+    detailFrame->setFixedWidth(338);
+
+    m_detailScroll = new QScrollArea(detailFrame);
+    m_detailScroll->setWidgetResizable(true);
+    m_detailScroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+    auto *detailScroll = m_detailScroll;
+
+    auto *detailInner = new QWidget(detailScroll);
+    detailInner->setObjectName(QStringLiteral("DetailInner"));
+    detailInner->setMaximumWidth(318);
+    detailInner->setStyleSheet(QStringLiteral("#DetailInner { background:#151b23; }"));
+    auto *dLayout = new QVBoxLayout(detailInner);
+    dLayout->setContentsMargins(10, 10, 10, 10);
+    dLayout->setSpacing(8);
+
+    m_previewLabel = new QLabel(detailInner);
+    m_previewLabel->setFixedSize(294, 170);
+    m_previewLabel->setAlignment(Qt::AlignCenter);
+    m_previewLabel->setStyleSheet(QStringLiteral("background:#0c1016; border:1px solid #263140; border-radius:4px; color:#64758a;"));
+    dLayout->addWidget(m_previewLabel);
+
+    m_titleLabel = new QLabel(QStringLiteral("Wayloom"), detailInner);
+    m_titleLabel->setWordWrap(true);
+    m_titleLabel->setStyleSheet(QStringLiteral("font-size:15px; font-weight:700; color:#f1f5f9; padding-top:2px;"));
+    dLayout->addWidget(m_titleLabel);
+
+    m_metaLabel = new QLabel(detailInner);
+    m_metaLabel->setWordWrap(true);
+    m_metaLabel->setStyleSheet(QStringLiteral("font-size:11px; color:#8b9cb0;"));
+    dLayout->addWidget(m_metaLabel);
+
+    m_tagsBadgeLabel = new QLabel(detailInner);
+    m_tagsBadgeLabel->setWordWrap(true);
+    m_tagsBadgeLabel->setStyleSheet(QStringLiteral("font-size:11px; color:#38bdf8;"));
+    dLayout->addWidget(m_tagsBadgeLabel);
+
+    m_applyBtn = new QPushButton(detailInner);
+    m_applyBtn->setObjectName(QStringLiteral("PrimaryBtn"));
+    m_applyBtn->setEnabled(false);
+    connect(m_applyBtn, &QPushButton::clicked, this, &MainWindow::onApplyClicked);
+    dLayout->addWidget(m_applyBtn);
+
+    auto *subActions = new QHBoxLayout();
+    subActions->setSpacing(6);
+    m_favBtn = new QPushButton(detailInner);
+    m_favBtn->setEnabled(false);
+    connect(m_favBtn, &QPushButton::clicked, this, &MainWindow::onToggleFavorite);
+
+    m_openDirBtn = new QPushButton(detailInner);
+    m_openDirBtn->setEnabled(false);
+    connect(m_openDirBtn, &QPushButton::clicked, this, &MainWindow::onOpenFolder);
+
+    subActions->addWidget(m_favBtn);
+    subActions->addWidget(m_openDirBtn);
+    dLayout->addLayout(subActions);
+
+    // Standard Properties
+    m_propsSectionLbl = makeSectionTitle(QStringLiteral("Properties"), detailInner);
+    dLayout->addWidget(m_propsSectionLbl);
+
+    auto *propForm = new QFormLayout();
+    propForm->setContentsMargins(0, 4, 0, 4);
+    propForm->setSpacing(7);
+
+    m_scaleCombo = new QComboBox(detailInner);
+    m_scaleCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_scaleCombo->setMinimumContentsLength(12);
+    m_scaleCombo->addItem(QStringLiteral("Fill"), static_cast<int>(ScaleMode::Fill));
+    m_scaleCombo->addItem(QStringLiteral("Fit"), static_cast<int>(ScaleMode::Fit));
+    m_scaleCombo->addItem(QStringLiteral("Stretch"), static_cast<int>(ScaleMode::Stretch));
+    connect(m_scaleCombo, &QComboBox::currentIndexChanged, this, [this]() {
+        if (auto *scr = selectedScreen()) {
+            m_manager->setScaleMode(scr->name(), static_cast<ScaleMode>(m_scaleCombo->currentData().toInt()));
+        }
+    });
+
+    m_backendCombo = new QComboBox(detailInner);
+    m_backendCombo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+    m_backendCombo->setMinimumContentsLength(12);
+    m_backendCombo->addItem(L("engine.auto"), static_cast<int>(BackendMode::Auto));
+    m_backendCombo->addItem(QStringLiteral("Native Video (mpv)"), static_cast<int>(BackendMode::NativeMpv));
+    m_backendCombo->addItem(QStringLiteral("Native Web (Chromium)"), static_cast<int>(BackendMode::NativeWeb));
+    m_backendCombo->addItem(L("engine.proton"), static_cast<int>(BackendMode::ProtonBridge));
+    m_backendCombo->addItem(QStringLiteral("Native Scene (linux-we)"), static_cast<int>(BackendMode::NativeScene));
+
+    m_fpsSpin = new QSpinBox(detailInner);
+    m_fpsSpin->setRange(15, 144);
+    m_fpsSpin->setValue(60);
+    m_fpsSpin->setSuffix(QStringLiteral(" FPS"));
+    connect(m_fpsSpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int fps) {
+        if (auto *scr = selectedScreen()) m_manager->setFpsLimit(scr->name(), fps);
+    });
+
+    auto *speedRow = new QHBoxLayout();
+    m_speedSlider = new QSlider(Qt::Horizontal, detailInner);
+    m_speedSlider->setRange(25, 200);
+    m_speedSlider->setValue(100);
+    m_speedValueLbl = new QLabel(QStringLiteral("100%"), detailInner);
+    m_speedValueLbl->setFixedWidth(36);
+    connect(m_speedSlider, &QSlider::valueChanged, this, [this](int val) {
+        m_speedValueLbl->setText(QString::number(val) + QLatin1Char('%'));
+        if (auto *scr = selectedScreen()) m_manager->setPlaybackSpeed(scr->name(), val / 100.0);
+    });
+    speedRow->addWidget(m_speedSlider, 1);
+    speedRow->addWidget(m_speedValueLbl);
+
+    m_flipCheck = new QCheckBox(detailInner);
+    connect(m_flipCheck, &QCheckBox::toggled, this, [this](bool flip) {
+        if (auto *scr = selectedScreen()) m_manager->setFlipHorizontal(scr->name(), flip);
+    });
+
+    m_muteCheck = new QCheckBox(detailInner);
+    m_muteCheck->setChecked(false);
+    connect(m_muteCheck, &QCheckBox::toggled, this, [this](bool muted) {
+        if (auto *scr = selectedScreen()) m_manager->setMuted(scr->name(), muted);
+    });
+
+    auto *volRow = new QHBoxLayout();
+    m_volumeSlider = new QSlider(Qt::Horizontal, detailInner);
+    m_volumeSlider->setRange(0, 100);
+    m_volumeSlider->setValue(50);
+    m_volValueLbl = new QLabel(QStringLiteral("50"), detailInner);
+    m_volValueLbl->setFixedWidth(36);
+    connect(m_volumeSlider, &QSlider::valueChanged, this, [this](int vol) {
+        m_volValueLbl->setText(QString::number(vol));
+        if (auto *scr = selectedScreen()) m_manager->setVolume(scr->name(), vol);
+    });
+    volRow->addWidget(m_volumeSlider, 1);
+    volRow->addWidget(m_volValueLbl);
+
+    m_scaleRowLbl = new QLabel(detailInner);
+    m_backendRowLbl = new QLabel(detailInner);
+    m_fpsRowLbl = new QLabel(detailInner);
+    m_speedRowLbl = new QLabel(detailInner);
+    m_volRowLbl = new QLabel(detailInner);
+
+    propForm->addRow(m_scaleRowLbl, m_scaleCombo);
+    propForm->addRow(m_backendRowLbl, m_backendCombo);
+    propForm->addRow(m_fpsRowLbl, m_fpsSpin);
+    propForm->addRow(m_speedRowLbl, speedRow);
+    propForm->addRow(QString(), m_flipCheck);
+    propForm->addRow(QString(), m_muteCheck);
+    propForm->addRow(m_volRowLbl, volRow);
+    dLayout->addLayout(propForm);
+
+    // Dynamic Customizable Wallpaper Properties (from project.json)
+    m_customPropsSectionLbl = makeSectionTitle(QStringLiteral("Customizable Options"), detailInner);
+    m_customPropsSectionLbl->hide();
+    dLayout->addWidget(m_customPropsSectionLbl);
+
+    m_customPropsWidget = new QWidget(detailInner);
+    m_customPropsLayout = new QFormLayout(m_customPropsWidget);
+    m_customPropsLayout->setRowWrapPolicy(QFormLayout::WrapLongRows);
+    m_customPropsLayout->setContentsMargins(0, 4, 0, 4);
+    m_customPropsLayout->setSpacing(6);
+    m_customPropsWidget->hide();
+    dLayout->addWidget(m_customPropsWidget);
+
+    auto *presetBtns = new QHBoxLayout();
+    presetBtns->setSpacing(6);
+    m_copyJsonBtn = new QPushButton(L("prop.copy_json"), detailInner);
+    m_resetPropsBtn = new QPushButton(detailInner);
+    connect(m_copyJsonBtn, &QPushButton::clicked, this, &MainWindow::onCopyPropertiesJson);
+    connect(m_resetPropsBtn, &QPushButton::clicked, this, &MainWindow::onResetCustomProperties);
+    m_copyJsonBtn->hide();
+    m_resetPropsBtn->hide();
+    presetBtns->addWidget(m_copyJsonBtn);
+    presetBtns->addWidget(m_resetPropsBtn);
+    dLayout->addLayout(presetBtns);
+
+    dLayout->addStretch(1);
+
+    // Bottom Playback Controls
+    auto *playStrip = new QHBoxLayout();
+    playStrip->setSpacing(6);
+    m_pauseBtn = new QPushButton(detailInner);
+    connect(m_pauseBtn, &QPushButton::clicked, this, &MainWindow::onTogglePauseAll);
+
+    m_stopBtn = new QPushButton(detailInner);
+    m_stopBtn->setObjectName(QStringLiteral("DangerBtn"));
+    connect(m_stopBtn, &QPushButton::clicked, this, &MainWindow::onStopScreenClicked);
+
+    playStrip->addWidget(m_pauseBtn);
+    playStrip->addWidget(m_stopBtn);
+    dLayout->addLayout(playStrip);
+
+    detailScroll->setWidget(detailInner);
+    auto *detailWrap = new QVBoxLayout(detailFrame);
+    detailWrap->setContentsMargins(0, 0, 0, 0);
+    detailWrap->addWidget(detailScroll);
+    bodyLayout->addWidget(detailFrame);
+
+    m_mainStack->addWidget(libraryPage);
+
+    // --- Page 1: Native Steam Workshop Gallery ---
+    m_workshopBrowser = new WorkshopBrowser(m_mainStack);
+    connect(m_workshopBrowser, &WorkshopBrowser::statusMessage, this, [this](const QString &msg) {
+        statusBar()->showMessage(msg, 7000);
+    });
+    connect(m_workshopBrowser, &WorkshopBrowser::applyInstalledRequested, this, [this](const QString &wsId) {
+        for (const auto &it : m_allItems) {
+            if (it.id == wsId) {
+                onCardClicked(it);
+                onApplyClicked();
+                return;
+            }
+        }
+    });
+    m_mainStack->addWidget(m_workshopBrowser);
+
+    rootLayout->addWidget(m_mainStack, 1);
+
+    // ================= BOTTOM PLAYLIST BAR =================
+    m_playlistBar = new PlaylistBar(m_manager, this);
+    connect(m_playlistBar, &PlaylistBar::addSelectedRequested, this, [this]() {
+        if (m_selectedItem.isValid()) {
+            m_playlistBar->addItem(m_selectedItem);
+            statusBar()->showMessage(QStringLiteral("Oynatma listesine eklendi: ") + m_selectedItem.title, 4000);
+        }
+    });
+    connect(m_playlistBar, &PlaylistBar::itemActivated, this, [this](const WallpaperItem &item) {
+        onCardClicked(item);
+        onApplyClicked();
+    });
+    rootLayout->addWidget(m_playlistBar);
+
+    setCentralWidget(central);
+    statusBar()->showMessage(QStringLiteral("Wayloom 0.3 — GPU Hazır."));
+}
+
+void MainWindow::openWorkshopTab() {
+    switchPage(2);
+}
+
+bool MainWindow::selectWallpaperById(const QString &id) {
+    for (const WallpaperItem &item : m_allItems) {
+        if (item.id == id) {
+            onCardClicked(item);
+            return true;
+        }
+    }
+    return false;
+}
+
+void MainWindow::scrollInspectorToBottom() {
+    if (m_detailScroll && m_detailScroll->verticalScrollBar()) {
+        m_detailScroll->verticalScrollBar()->setValue(m_detailScroll->verticalScrollBar()->maximum());
+    }
+}
+
+void MainWindow::switchPage(int pageIndex) {
+    m_currentTab = pageIndex;
+    auto setActive = [](QPushButton *btn, bool active) {
+        btn->setProperty("active", active);
+        btn->style()->unpolish(btn);
+        btn->style()->polish(btn);
+    };
+    setActive(m_installedTabBtn, pageIndex == 0);
+    setActive(m_favoritesTabBtn, pageIndex == 1);
+    setActive(m_workshopTabBtn, pageIndex == 2);
+
+    if (pageIndex == 2) {
+        m_mainStack->setCurrentIndex(1);
+        m_workshopBrowser->ensureLoaded();
+    } else {
+        m_mainStack->setCurrentIndex(0);
+        rebuildGrid();
+    }
+}
+
+void MainWindow::retranslateUi() {
+    updateTabCounts();
+    m_workshopTabBtn->setText(L("nav.workshop"));
+    m_toggleFilterBtn->setText(L("btn.filters"));
+    m_screenLabel->setText(L("lbl.screen"));
+    m_addFolderBtn->setText(L("btn.add_folder"));
+    m_refreshBtn->setText(L("btn.refresh"));
+    m_settingsBtn->setText(L("btn.settings"));
+
+    m_searchEdit->setPlaceholderText(L("lbl.search"));
+    m_resetFiltersBtn->setText(L("btn.reset_filters"));
+    m_sortCombo->setItemText(0, L("sort.title"));
+    m_sortCombo->setItemText(1, L("sort.favorites"));
+    m_sortCombo->setItemText(2, L("sort.size"));
+    m_sortCombo->setItemText(3, L("sort.subscribed"));
+    m_sortCombo->setItemText(4, L("sort.updated"));
+    m_sortCombo->setItemText(5, L("sort.type"));
+
+    m_ageSectionLbl->setText(L("sec.age_rating"));
+    m_rateEveryoneCheck->setText(L("age.everyone"));
+    m_rateQuestionableCheck->setText(L("age.questionable"));
+    m_rateMatureCheck->setText(L("age.mature"));
+
+    m_typeSectionLbl->setText(L("sec.type"));
+    m_typeSceneCheck->setText(L("type.scene"));
+    m_typeVideoCheck->setText(L("type.video"));
+    m_typeWebCheck->setText(L("type.web"));
+    m_typeAppCheck->setText(L("type.app"));
+
+    m_srcSectionLbl->setText(L("sec.source"));
+    m_srcWorkshopCheck->setText(L("src.workshop"));
+    m_srcDefaultCheck->setText(L("src.default"));
+    m_srcLocalCheck->setText(L("src.local"));
+
+    m_tagsSectionLbl->setText(L("sec.tags"));
+    if (m_tagsAllBtn) m_tagsAllBtn->setText(L("btn.tags_all"));
+    if (m_tagsClearBtn) m_tagsClearBtn->setText(L("btn.tags_clear"));
+    m_propsSectionLbl->setText(L("sec.properties"));
+    m_customPropsSectionLbl->setText(L("sec.custom_props"));
+
+    m_scaleRowLbl->setText(L("prop.scaling"));
+    m_backendRowLbl->setText(L("prop.backend"));
+    m_fpsRowLbl->setText(L("prop.fps"));
+    m_speedRowLbl->setText(L("prop.speed"));
+    m_volRowLbl->setText(L("prop.volume"));
+
+    m_scaleCombo->setItemText(0, L("scale.fill"));
+    m_scaleCombo->setItemText(1, L("scale.fit"));
+    m_scaleCombo->setItemText(2, L("scale.stretch"));
+
+    m_backendCombo->setItemText(0, L("engine.auto"));
+    m_backendCombo->setItemText(3, L("engine.proton"));
+    if (m_copyJsonBtn) m_copyJsonBtn->setText(L("prop.copy_json"));
+
+    m_applyBtn->setText(L("btn.apply"));
+    m_favBtn->setText(L("btn.fav_add"));
+    m_openDirBtn->setText(L("btn.open_dir"));
+    m_flipCheck->setText(L("prop.flip"));
+    m_muteCheck->setText(L("prop.mute"));
+    m_resetPropsBtn->setText(L("prop.reset_props"));
+    m_pauseBtn->setText(m_allPaused ? L("btn.resume") : L("btn.pause"));
+    m_stopBtn->setText(L("btn.stop_screen"));
+
+    if (m_trayShowAct) m_trayShowAct->setText(L("tray.show"));
+    if (m_trayNextAct) m_trayNextAct->setText(L("tray.next"));
+    if (m_trayPauseAct) m_trayPauseAct->setText(L("tray.pause"));
+    if (m_trayStopAct) m_trayStopAct->setText(L("tray.stop"));
+    if (m_trayQuitAct) m_trayQuitAct->setText(L("tray.quit"));
+
+    if (m_selectedItem.isValid()) {
+        updateInspector(m_selectedItem);
+    }
+    if (!m_allItems.isEmpty()) {
+        rebuildTagFilters();
+    }
+    if (m_playlistBar) m_playlistBar->retranslateUi();
+    if (m_workshopBrowser) m_workshopBrowser->retranslateUi();
+}
+
+void MainWindow::setupWorkshopWatcher() {
+    m_workshopWatcher = new QFileSystemWatcher(this);
+    for (const QString &lib : WorkshopScanner::discoverSteamLibraries()) {
+        const QString wsDir = lib + QStringLiteral("/steamapps/workshop/content/431960");
+        if (QFileInfo::exists(wsDir)) {
+            m_workshopWatcher->addPath(wsDir);
+        }
+    }
+    connect(m_workshopWatcher, &QFileSystemWatcher::directoryChanged, this, [this]() {
+        // Debounce slightly while Steam finishes writing project.json
+        QTimer::singleShot(1500, this, &MainWindow::refreshLibrary);
+    });
+}
+
+void MainWindow::setupTrayIcon() {
+    if (!QSystemTrayIcon::isSystemTrayAvailable()) {
+        return;
+    }
+
+    m_trayIcon = new QSystemTrayIcon(this);
+    m_trayIcon->setIcon(QIcon(QStringLiteral(":/icons/wayloom.png")));
+    m_trayIcon->setToolTip(QStringLiteral("Wayloom — Hybrid Wayland Wallpaper Player"));
+
+    auto *menu = new QMenu(this);
+    m_trayShowAct = menu->addAction(L("tray.show"));
+    connect(m_trayShowAct, &QAction::triggered, this, [this]() {
+        showNormal();
+        raise();
+        activateWindow();
+    });
+
+    m_trayNextAct = menu->addAction(L("tray.next"));
+    connect(m_trayNextAct, &QAction::triggered, m_manager, &WallpaperManager::nextPlaylistItem);
+
+    m_trayPauseAct = menu->addAction(L("tray.pause"));
+    connect(m_trayPauseAct, &QAction::triggered, this, &MainWindow::onTogglePauseAll);
+
+    m_trayStopAct = menu->addAction(L("tray.stop"));
+    connect(m_trayStopAct, &QAction::triggered, this, [this]() {
+        m_manager->stopAll();
+        statusBar()->showMessage(QStringLiteral("Tüm duvar kağıtları durduruldu."));
+    });
+
+    menu->addSeparator();
+    m_trayQuitAct = menu->addAction(L("tray.quit"));
+    connect(m_trayQuitAct, &QAction::triggered, qApp, [this]() {
+        m_manager->stopAll();
+        qApp->quit();
+    });
+
+    m_trayIcon->setContextMenu(menu);
+    connect(m_trayIcon, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
+        if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
+            if (isVisible()) hide();
+            else { showNormal(); raise(); activateWindow(); }
+        }
+    });
+    m_trayIcon->show();
+}
+
+void MainWindow::populateScreens() {
+    const QString prev = m_screenCombo->currentData().toString();
+    m_screenCombo->clear();
+
+    for (QScreen *s : QGuiApplication::screens()) {
+        const QString label = QStringLiteral("%1 (%2x%3)")
+                                  .arg(s->name())
+                                  .arg(s->size().width())
+                                  .arg(s->size().height());
+        m_screenCombo->addItem(label, s->name());
+    }
+
+    if (!prev.isEmpty()) {
+        int idx = m_screenCombo->findData(prev);
+        if (idx >= 0) m_screenCombo->setCurrentIndex(idx);
+    }
+    if (m_playlistBar) {
+        m_playlistBar->setActiveScreenName(m_screenCombo->currentData().toString());
+    }
+
+    // Sync standard screen controls from saved config for active screen
+    const QString scrName = m_screenCombo->currentData().toString();
+    if (m_manager && m_manager->config().screens.contains(scrName)) {
+        const ScreenWallpaperConfig &sc = m_manager->config().screens.value(scrName);
+        QSignalBlocker b1(m_scaleCombo), b2(m_backendCombo), b3(m_fpsSpin),
+                       b4(m_speedSlider), b5(m_flipCheck), b6(m_muteCheck), b7(m_volumeSlider);
+        int sIdx = m_scaleCombo->findData(static_cast<int>(sc.scaleMode));
+        if (sIdx >= 0) m_scaleCombo->setCurrentIndex(sIdx);
+        int bIdx = m_backendCombo->findData(static_cast<int>(sc.backendMode));
+        if (bIdx >= 0) m_backendCombo->setCurrentIndex(bIdx);
+        m_fpsSpin->setValue(qBound(15, sc.fpsLimit, 144));
+        const int sp = qBound(25, qRound(sc.playbackSpeed * 100.0), 200);
+        m_speedSlider->setValue(sp);
+        m_speedValueLbl->setText(QString::number(sp) + QLatin1Char('%'));
+        m_flipCheck->setChecked(sc.flipHorizontal);
+        m_muteCheck->setChecked(sc.muted);
+        const int vol = qBound(0, sc.volume, 100);
+        m_volumeSlider->setValue(vol);
+        if (m_volValueLbl) m_volValueLbl->setText(QString::number(vol));
+    }
+}
+
+void MainWindow::loadFilterUiFromConfig() {
+    m_loadingFilters = true;
+    const auto &f = m_manager->config().filters;
+    m_rateEveryoneCheck->setChecked(f.showEveryone);
+    m_rateQuestionableCheck->setChecked(f.showQuestionable);
+    m_rateMatureCheck->setChecked(f.showMature);
+    m_typeSceneCheck->setChecked(f.showScene);
+    m_typeVideoCheck->setChecked(f.showVideo);
+    m_typeWebCheck->setChecked(f.showWeb);
+    m_typeAppCheck->setChecked(f.showApplication);
+    m_srcWorkshopCheck->setChecked(f.showWorkshop);
+    m_srcDefaultCheck->setChecked(f.showDefault);
+    m_srcLocalCheck->setChecked(f.showLocal);
+    int sortIdx = m_sortCombo->findData(f.sortBy);
+    if (sortIdx >= 0) m_sortCombo->setCurrentIndex(sortIdx);
+    m_sortAscending = f.sortAscending;
+    m_sortDirBtn->setText(m_sortAscending ? QStringLiteral("▲") : QStringLiteral("▼"));
+    m_loadingFilters = false;
+}
+
+void MainWindow::saveFilterUiToConfig() {
+    if (m_loadingFilters) return;
+    auto &f = m_manager->config().filters;
+    f.showEveryone = m_rateEveryoneCheck->isChecked();
+    f.showQuestionable = m_rateQuestionableCheck->isChecked();
+    f.showMature = m_rateMatureCheck->isChecked();
+    f.showScene = m_typeSceneCheck->isChecked();
+    f.showVideo = m_typeVideoCheck->isChecked();
+    f.showWeb = m_typeWebCheck->isChecked();
+    f.showApplication = m_typeAppCheck->isChecked();
+    f.showWorkshop = m_srcWorkshopCheck->isChecked();
+    f.showDefault = m_srcDefaultCheck->isChecked();
+    f.showLocal = m_srcLocalCheck->isChecked();
+    f.sortBy = m_sortCombo->currentData().toString();
+    f.sortAscending = m_sortAscending;
+    m_manager->saveConfig();
+}
+
+void MainWindow::onFilterChanged() {
+    m_currentPage = 0;
+    saveFilterUiToConfig();
+    rebuildGrid();
+}
+
+void MainWindow::onResetFilters() {
+    m_loadingFilters = true;
+    m_currentPage = 0;
+    m_searchEdit->clear();
+    m_sortCombo->setCurrentIndex(0);
+    m_sortAscending = true;
+    m_sortDirBtn->setText(QStringLiteral("▲"));
+    m_rateEveryoneCheck->setChecked(true);
+    m_rateQuestionableCheck->setChecked(true);
+    m_rateMatureCheck->setChecked(false);
+    m_typeSceneCheck->setChecked(true);
+    m_typeVideoCheck->setChecked(true);
+    m_typeWebCheck->setChecked(true);
+    m_typeAppCheck->setChecked(true);
+    m_srcWorkshopCheck->setChecked(true);
+    m_srcDefaultCheck->setChecked(true);
+    m_srcLocalCheck->setChecked(true);
+    m_selectedTags.clear();
+    for (QCheckBox *cb : m_tagChecks) cb->setChecked(false);
+    m_loadingFilters = false;
+    saveFilterUiToConfig();
+    rebuildGrid();
+}
+
+void MainWindow::rebuildTagFilters() {
+    for (QCheckBox *cb : m_tagChecks) {
+        m_tagsLayout->removeWidget(cb);
+        cb->deleteLater();
+    }
+    m_tagChecks.clear();
+
+    QMap<QString, int> tagCounts;
+    for (const WallpaperItem &item : m_allItems) {
+        if (item.tags.isEmpty()) {
+            tagCounts[QStringLiteral("Unspecified")] += 1;
+        } else {
+            QSet<QString> seenOnItem;
+            for (const QString &t : item.tags) {
+                const QString norm = (t.compare(QStringLiteral("Unspecified"), Qt::CaseInsensitive) == 0)
+                                         ? QStringLiteral("Unspecified")
+                                         : t;
+                if (!seenOnItem.contains(norm)) {
+                    seenOnItem.insert(norm);
+                    tagCounts[norm] += 1;
+                }
+            }
+        }
+    }
+
+    QVector<QPair<QString, int>> sortedTags;
+    for (auto it = tagCounts.begin(); it != tagCounts.end(); ++it) {
+        sortedTags.append({it.key(), it.value()});
+    }
+    std::sort(sortedTags.begin(), sortedTags.end(), [](const auto &a, const auto &b) {
+        if (a.second != b.second) return a.second > b.second;
+        return a.first.compare(b.first, Qt::CaseInsensitive) < 0;
+    });
+
+    for (const auto &pair : sortedTags) {
+        const QString display = I18n::instance().translateTag(pair.first);
+        auto *cb = new QCheckBox(QStringLiteral("%1 (%2)").arg(display).arg(pair.second), m_filterPanel);
+        cb->setProperty("tagName", pair.first);
+        cb->setChecked(m_selectedTags.contains(pair.first));
+        const QString tagName = pair.first;
+        connect(cb, &QCheckBox::toggled, this, [this, tagName](bool checked) {
+            if (checked) m_selectedTags.insert(tagName);
+            else m_selectedTags.remove(tagName);
+            m_currentPage = 0;
+            rebuildGrid();
+        });
+        m_tagsLayout->addWidget(cb);
+        m_tagChecks.append(cb);
+    }
+}
+
+void MainWindow::updateTabCounts() {
+    int favCount = 0;
+    for (const WallpaperItem &item : m_allItems) {
+        if (m_manager->config().favorites.contains(itemKey(item))) ++favCount;
+    }
+    m_installedTabBtn->setText(QStringLiteral("%1 (%2)").arg(L("nav.installed")).arg(m_allItems.size()));
+    m_favoritesTabBtn->setText(QStringLiteral("%1 (%2)").arg(L("nav.favorites")).arg(favCount));
+}
+
+void MainWindow::refreshLibrary() {
+    WorkshopScanner scanner;
+    m_allItems = scanner.scanAll(m_manager->config().customDirs);
+    rebuildTagFilters();
+    updateTabCounts();
+    if (m_playlistBar) m_playlistBar->setLibraryItems(m_allItems);
+    if (m_workshopBrowser) {
+        QSet<QString> ids;
+        for (const auto &it : m_allItems) ids.insert(it.id);
+        m_workshopBrowser->setInstalledIds(ids);
+    }
+    rebuildGrid();
+}
+
+void MainWindow::rebuildGrid() {
+    for (WallpaperCard *c : m_cards) {
+        m_gridLayout->removeWidget(c);
+        c->deleteLater();
+    }
+    m_cards.clear();
+    m_gridLayout->removeWidget(m_emptyLabel);
+
+    const QString query = m_searchEdit->text().trimmed();
+    const bool favOnly = (m_currentTab == 1);
+
+    QVector<WallpaperItem> filtered;
+    for (const WallpaperItem &item : m_allItems) {
+        if (favOnly && !m_manager->config().favorites.contains(itemKey(item))) continue;
+
+        if (item.ageRating == AgeRating::Everyone && !m_rateEveryoneCheck->isChecked()) continue;
+        if (item.ageRating == AgeRating::Questionable && !m_rateQuestionableCheck->isChecked()) continue;
+        if (item.ageRating == AgeRating::Mature && !m_rateMatureCheck->isChecked()) continue;
+
+        if (item.type == WallpaperType::Scene && !m_typeSceneCheck->isChecked()) continue;
+        if (item.type == WallpaperType::Video && !m_typeVideoCheck->isChecked()) continue;
+        if (item.type == WallpaperType::Web && !m_typeWebCheck->isChecked()) continue;
+        if (item.type == WallpaperType::Application && !m_typeAppCheck->isChecked()) continue;
+
+        if (item.source == WallpaperSource::SteamWorkshop && !m_srcWorkshopCheck->isChecked()) continue;
+        if (item.source == WallpaperSource::DefaultPreset && !m_srcDefaultCheck->isChecked()) continue;
+        if (item.source == WallpaperSource::LocalCustom && !m_srcLocalCheck->isChecked()) continue;
+
+        if (!m_selectedTags.isEmpty()) {
+            bool tagMatch = false;
+            if (item.tags.isEmpty() && m_selectedTags.contains(QStringLiteral("Unspecified"))) {
+                tagMatch = true;
+            } else {
+                for (const QString &t : item.tags) {
+                    const QString norm = (t.compare(QStringLiteral("Unspecified"), Qt::CaseInsensitive) == 0)
+                                             ? QStringLiteral("Unspecified")
+                                             : t;
+                    if (m_selectedTags.contains(norm)) { tagMatch = true; break; }
+                }
+            }
+            if (!tagMatch) continue;
+        }
+
+        if (!query.isEmpty()) {
+            bool match = item.title.contains(query, Qt::CaseInsensitive) ||
+                         item.id.contains(query, Qt::CaseInsensitive);
+            if (!match) {
+                for (const QString &t : item.tags) {
+                    if (t.contains(query, Qt::CaseInsensitive)) { match = true; break; }
+                }
+            }
+            if (!match) continue;
+        }
+
+        filtered.append(item);
+    }
+
+    const QString sortKey = m_sortCombo->currentData().toString();
+    QCollator collator;
+    collator.setNumericMode(true);
+    collator.setCaseSensitivity(Qt::CaseInsensitive);
+
+    std::sort(filtered.begin(), filtered.end(), [&](const WallpaperItem &a, const WallpaperItem &b) {
+        int cmp = 0;
+        if (sortKey == QLatin1String("favorites")) {
+            const bool fa = m_manager->config().favorites.contains(itemKey(a));
+            const bool fb = m_manager->config().favorites.contains(itemKey(b));
+            if (fa != fb) cmp = fa ? -1 : 1;
+            else cmp = collator.compare(a.title, b.title);
+        } else if (sortKey == QLatin1String("size")) {
+            if (a.sizeBytes != b.sizeBytes) cmp = (a.sizeBytes > b.sizeBytes) ? -1 : 1;
+            else cmp = collator.compare(a.title, b.title);
+        } else if (sortKey == QLatin1String("subscribed")) {
+            if (a.subscribedTime != b.subscribedTime) cmp = (a.subscribedTime > b.subscribedTime) ? -1 : 1;
+            else cmp = collator.compare(a.title, b.title);
+        } else if (sortKey == QLatin1String("updated")) {
+            if (a.lastModified != b.lastModified) cmp = (a.lastModified > b.lastModified) ? -1 : 1;
+            else cmp = collator.compare(a.title, b.title);
+        } else if (sortKey == QLatin1String("type")) {
+            if (a.type != b.type) cmp = (static_cast<int>(a.type) < static_cast<int>(b.type)) ? -1 : 1;
+            else cmp = collator.compare(a.title, b.title);
+        } else {
+            cmp = collator.compare(a.title, b.title);
+        }
+        return m_sortAscending ? (cmp < 0) : (cmp > 0);
+    });
+
+    if (filtered.isEmpty()) {
+        m_paginationBar->hide();
+        m_emptyLabel->setText(
+            m_allItems.isEmpty()
+                ? QStringLiteral("Duvar kağıdı bulunamadı. 'Atölye' sekmesinden yeni içerik indirebilir veya '+ Klasör' ekleyebilirsiniz.")
+                : QStringLiteral("Seçili filtrelere uyan duvar kağıdı yok (%1 toplam öğeden 0 gösteriliyor).\nSol paneldeki Yaş Derecelendirmesi veya Etiket filtrelerini kontrol edin.")
+                      .arg(m_allItems.size()));
+        m_emptyLabel->show();
+        m_gridLayout->addWidget(m_emptyLabel, 0, 0);
+        return;
+    }
+
+    m_emptyLabel->hide();
+    constexpr int kPageSize = 48;
+    const int totalPages = qMax(1, (filtered.size() + kPageSize - 1) / kPageSize);
+    m_currentPage = qBound(0, m_currentPage, totalPages - 1);
+    const int startIdx = m_currentPage * kPageSize;
+    const int endIdx = qMin(filtered.size(), startIdx + kPageSize);
+
+    const int vpW = m_gridScroll->viewport()->width();
+    const int filterW = m_filterPanel->maximumWidth();
+    const int availW = qMax(360, (vpW > 200 ? vpW : width() - filterW - 338) - 34);
+    m_lastViewportW = availW;
+    constexpr int kSpacing = 8;
+    const int cols = qMax(2, (availW + kSpacing) / 184);
+    const int tileSize = qBound(148, (availW - (cols - 1) * kSpacing) / cols, 236);
+
+    for (int i = startIdx; i < endIdx; ++i) {
+        const int localIdx = i - startIdx;
+        const bool isFav = m_manager->config().favorites.contains(itemKey(filtered[i]));
+        auto *card = new WallpaperCard(filtered[i], isFav, tileSize, m_gridContainer);
+        if (m_selectedItem.isValid() && itemKey(filtered[i]) == itemKey(m_selectedItem)) {
+            card->setSelected(true);
+        }
+        connect(card, &WallpaperCard::clicked, this, &MainWindow::onCardClicked);
+        connect(card, &WallpaperCard::doubleClicked, this, [this](const WallpaperItem &item) {
+            onCardClicked(item);
+            onApplyClicked();
+        });
+        connect(card, &WallpaperCard::addToPlaylistRequested, this, [this](const WallpaperItem &item) {
+            m_playlistBar->addItem(item);
+        });
+        connect(card, &WallpaperCard::toggleFavoriteRequested, this, [this](const WallpaperItem &item) {
+            onCardClicked(item);
+            onToggleFavorite();
+        });
+        connect(card, &WallpaperCard::openFolderRequested, this, [this](const WallpaperItem &item) {
+            if (!item.dirPath.isEmpty()) openHostUrl(QUrl::fromLocalFile(item.dirPath));
+        });
+        m_gridLayout->addWidget(card, localIdx / cols, localIdx % cols);
+        m_cards.append(card);
+    }
+
+    // Auto-select first item so detail panel is populated immediately
+    if (!m_selectedItem.isValid() && !filtered.isEmpty()) {
+        onCardClicked(filtered.first());
+    }
+
+    // Rebuild pagination buttons
+    while (QLayoutItem *child = m_paginationLayout->takeAt(0)) {
+        if (child->widget()) child->widget()->deleteLater();
+        delete child;
+    }
+    if (totalPages > 1) {
+        m_paginationBar->show();
+        auto addPageBtn = [&](const QString &text, int targetPage, bool active, bool enabled) {
+            auto *b = new QPushButton(text, m_paginationBar);
+            b->setFixedHeight(26);
+            b->setMinimumWidth(28);
+            b->setEnabled(enabled);
+            if (active) b->setObjectName(QStringLiteral("PrimaryBtn"));
+            connect(b, &QPushButton::clicked, this, [this, targetPage]() {
+                m_currentPage = targetPage;
+                m_gridScroll->verticalScrollBar()->setValue(0);
+                rebuildGrid();
+            });
+            m_paginationLayout->addWidget(b);
+        };
+        addPageBtn(QStringLiteral("«"), qMax(0, m_currentPage - 1), false, m_currentPage > 0);
+        const int winStart = qMax(0, m_currentPage - 3);
+        const int winEnd = qMin(totalPages - 1, m_currentPage + 3);
+        for (int p = winStart; p <= winEnd; ++p) {
+            addPageBtn(QString::number(p + 1), p, p == m_currentPage, true);
+        }
+        addPageBtn(QStringLiteral("»"), qMin(totalPages - 1, m_currentPage + 1), false, m_currentPage < totalPages - 1);
+    } else {
+        m_paginationBar->hide();
+    }
+
+    statusBar()->showMessage(QStringLiteral("%1 / %2 (%3 %4/%5)")
+                                 .arg(filtered.size()).arg(m_allItems.size())
+                                 .arg(L("lbl.page"))
+                                 .arg(m_currentPage + 1).arg(totalPages));
+}
+
+void MainWindow::rebuildCustomPropertiesUi(const WallpaperItem &item) {
+    while (m_customPropsLayout->rowCount() > 0) {
+        m_customPropsLayout->removeRow(0);
+    }
+
+    if (item.properties.isEmpty()) {
+        m_customPropsSectionLbl->hide();
+        m_customPropsWidget->hide();
+        m_resetPropsBtn->hide();
+        m_copyJsonBtn->hide();
+        return;
+    }
+
+    const QString key = itemKey(item);
+    QJsonObject savedOverrides = m_manager->config().wallpaperProperties.value(key);
+
+    // Sort properties by Wallpaper Engine's "order" (then "index", then key)
+    struct PropEntry {
+        QString key;
+        QJsonObject def;
+        int order = 999999;
+        int index = 999999;
+    };
+    QVector<PropEntry> ordered;
+    ordered.reserve(item.properties.size());
+    for (auto it = item.properties.begin(); it != item.properties.end(); ++it) {
+        if (!it.value().isObject()) continue;
+        const QJsonObject def = it.value().toObject();
+        PropEntry e;
+        e.key = it.key();
+        e.def = def;
+        e.order = def.contains(QStringLiteral("order")) ? def.value(QStringLiteral("order")).toInt(999999) : 999999;
+        e.index = def.contains(QStringLiteral("index")) ? def.value(QStringLiteral("index")).toInt(999999) : 999999;
+        ordered.append(e);
+    }
+    std::sort(ordered.begin(), ordered.end(), [](const PropEntry &a, const PropEntry &b) {
+        if (a.order != b.order) return a.order < b.order;
+        if (a.index != b.index) return a.index < b.index;
+        return a.key.compare(b.key, Qt::CaseInsensitive) < 0;
+    });
+
+    // Shared effective value map & conditional row trackers for dynamic visibility
+    struct CondRow {
+        QString condition;
+        QWidget *labelWidget = nullptr;
+        QWidget *fieldWidget = nullptr;
+    };
+    auto effectiveVals = std::make_shared<QJsonObject>();
+    auto condRows = std::make_shared<QVector<CondRow>>();
+
+    for (const PropEntry &pe : ordered) {
+        const QJsonValue v = savedOverrides.contains(pe.key)
+                                 ? savedOverrides.value(pe.key).toObject().value(QStringLiteral("value"))
+                                 : pe.def.value(QStringLiteral("value"));
+        effectiveVals->insert(pe.key, v);
+    }
+
+    auto refreshConditions = [effectiveVals, condRows]() {
+        for (const CondRow &cr : *condRows) {
+            const bool vis = evaluateWeCondition(cr.condition, *effectiveVals);
+            if (cr.labelWidget) cr.labelWidget->setVisible(vis);
+            if (cr.fieldWidget) cr.fieldWidget->setVisible(vis);
+        }
+    };
+
+    int addedCount = 0;
+    for (const PropEntry &pe : ordered) {
+        const QString propKey = pe.key;
+        const QJsonObject def = pe.def;
+        const QString type = def.value(QStringLiteral("type")).toString().toLower();
+        const QString rawText = def.value(QStringLiteral("text")).toString();
+        const QString condition = def.value(QStringLiteral("condition")).toString().trimmed();
+
+        QString plainLabel = rawText;
+        plainLabel.remove(QRegularExpression(QStringLiteral("<[^>]*>")));
+        plainLabel.replace(QStringLiteral("&lt;"), QStringLiteral("<"));
+        plainLabel.replace(QStringLiteral("&gt;"), QStringLiteral(">"));
+        plainLabel.replace(QStringLiteral("&amp;"), QStringLiteral("&"));
+        plainLabel = plainLabel.trimmed();
+
+        const bool isHeading = rawText.contains(QStringLiteral("<h1"), Qt::CaseInsensitive) ||
+                               rawText.contains(QStringLiteral("<h2"), Qt::CaseInsensitive) ||
+                               rawText.contains(QStringLiteral("<h3"), Qt::CaseInsensitive) ||
+                               rawText.contains(QStringLiteral("<h4"), Qt::CaseInsensitive) ||
+                               rawText.contains(QStringLiteral("<b>"), Qt::CaseInsensitive);
+
+        if (type == QLatin1String("text")) {
+            QWidget *rowW = nullptr;
+            if (rawText.contains(QStringLiteral("<hr"), Qt::CaseInsensitive) && plainLabel.isEmpty()) {
+                auto *line = new QFrame(m_customPropsWidget);
+                line->setFrameShape(QFrame::HLine);
+                line->setFrameShadow(QFrame::Plain);
+                line->setFixedHeight(1);
+                line->setStyleSheet(QStringLiteral("background:#263345; border:none; margin:4px 0;"));
+                m_customPropsLayout->addRow(line);
+                rowW = line;
+            } else if (!plainLabel.isEmpty()) {
+                auto *txtLbl = new QLabel(m_customPropsWidget);
+                txtLbl->setTextFormat(Qt::RichText);
+                txtLbl->setOpenExternalLinks(false);
+                txtLbl->setWordWrap(true);
+                txtLbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
+                txtLbl->setText(sanitizeWeRichText(rawText));
+                txtLbl->setStyleSheet(QStringLiteral(
+                    "color:#b4c6dc; font-size:11px; line-height:1.35; padding:2px 2px 4px 2px; background:transparent;"));
+                m_customPropsLayout->addRow(txtLbl);
+                rowW = txtLbl;
+            }
+            if (rowW && !condition.isEmpty()) {
+                condRows->append({condition, nullptr, rowW});
+            }
+            if (rowW) ++addedCount;
+            continue;
+        }
+
+        QString label = plainLabel.isEmpty() ? propKey : plainLabel;
+        if (label == QLatin1String("ui_browse_properties_scheme_color") || propKey == QLatin1String("schemecolor")) {
+            label = L("prop.scheme_color");
+        } else if (label.startsWith(QLatin1String("ui_browse_properties_"))) {
+            label = label.mid(21).replace(QLatin1Char('_'), QLatin1Char(' '));
+        }
+        if (label.length() > 26) label = label.left(25) + QStringLiteral("…");
+
+        const QJsonValue currentVal = effectiveVals->value(propKey);
+
+        auto emitPropertyUpdate = [this, key, propKey, effectiveVals, refreshConditions](const QJsonValue &newVal) {
+            effectiveVals->insert(propKey, newVal);
+            refreshConditions();
+
+            QJsonObject overrides = m_manager->config().wallpaperProperties.value(key);
+            QJsonObject entry;
+            entry.insert(QStringLiteral("value"), newVal);
+            overrides.insert(propKey, entry);
+            const QString scrName = selectedScreen() ? selectedScreen()->name() : QString();
+            m_manager->applyCustomProperties(scrName, key, overrides);
+        };
+
+        auto trackRow = [&](QWidget *lblW, QWidget *fieldW) {
+            if (!condition.isEmpty()) {
+                condRows->append({condition, lblW, fieldW});
+            }
+        };
+
+        if (type == QLatin1String("bool")) {
+            auto *cb = new QCheckBox(label, m_customPropsWidget);
+            if (isHeading) {
+                cb->setStyleSheet(QStringLiteral("font-weight:700; font-size:13px; color:#eef5ff; padding-top:4px;"));
+            }
+            cb->setChecked(currentVal.toBool());
+            connect(cb, &QCheckBox::toggled, this, [emitPropertyUpdate](bool checked) {
+                emitPropertyUpdate(checked);
+            });
+            m_customPropsLayout->addRow(cb);
+            trackRow(nullptr, cb);
+            ++addedCount;
+        } else if (type == QLatin1String("slider")) {
+            const double minV = def.value(QStringLiteral("min")).toDouble(0.0);
+            const double maxV = def.value(QStringLiteral("max")).toDouble(100.0);
+            const double stepV = def.value(QStringLiteral("step")).toDouble(0.0);
+            const int precision = qBound(1, def.value(QStringLiteral("precision")).toInt(2), 3);
+
+            // Respect Wallpaper Engine's "fraction" field! (e.g. songnumber has fraction:false -> integer 1..6)
+            bool isFloat = false;
+            if (def.contains(QStringLiteral("fraction"))) {
+                isFloat = def.value(QStringLiteral("fraction")).toBool(false);
+            } else if (stepV > 0.0) {
+                isFloat = (qAbs(stepV - qRound(stepV)) > 1e-6);
+            } else {
+                isFloat = (qAbs(minV - qRound(minV)) > 1e-6) ||
+                          (qAbs(maxV - qRound(maxV)) > 1e-6) ||
+                          ((maxV - minV) <= 1.0);
+            }
+
+            const int scale = isFloat ? static_cast<int>(std::pow(10, precision)) : 1;
+            double val = currentVal.toDouble(minV);
+            if (!isFloat) {
+                val = static_cast<double>(qRound(val));
+            }
+            val = qBound(minV, val, maxV);
+
+            // Sanitize any stale float value previously saved for an integer slider
+            if (!isFloat && savedOverrides.contains(propKey)) {
+                const double rawSaved = savedOverrides.value(propKey).toObject().value(QStringLiteral("value")).toDouble(val);
+                if (qAbs(rawSaved - qRound(rawSaved)) > 1e-6) {
+                    QJsonObject fixedEntry;
+                    fixedEntry.insert(QStringLiteral("value"), qRound(val));
+                    savedOverrides.insert(propKey, fixedEntry);
+                    m_manager->config().wallpaperProperties.insert(key, savedOverrides);
+                    m_manager->saveConfig();
+                }
+            }
+
+            auto *rowContainer = new QWidget(m_customPropsWidget);
+            auto *row = new QHBoxLayout(rowContainer);
+            row->setContentsMargins(0, 0, 0, 0);
+            row->setSpacing(6);
+            auto *slider = new QSlider(Qt::Horizontal, rowContainer);
+            slider->setRange(qRound(minV * scale), qRound(maxV * scale));
+            if (!isFloat && stepV >= 1.0) {
+                slider->setSingleStep(qRound(stepV));
+                slider->setPageStep(qRound(stepV));
+            } else {
+                slider->setSingleStep(1);
+                slider->setPageStep(isFloat ? qMax(1, scale / 10) : 1);
+            }
+            slider->setValue(qRound(val * scale));
+            auto *valLbl = new QLabel(
+                isFloat ? QString::number(val, 'f', precision) : QString::number(qRound(val)),
+                rowContainer);
+            valLbl->setFixedWidth(36);
+            valLbl->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+            connect(slider, &QSlider::valueChanged, this, [emitPropertyUpdate, valLbl, isFloat, scale, precision](int v) {
+                if (isFloat) {
+                    const double dv = static_cast<double>(v) / scale;
+                    valLbl->setText(QString::number(dv, 'f', precision));
+                    emitPropertyUpdate(QJsonValue(dv));
+                } else {
+                    valLbl->setText(QString::number(v));
+                    emitPropertyUpdate(QJsonValue(v));
+                }
+            });
+            row->addWidget(slider, 1);
+            row->addWidget(valLbl);
+            auto *lblW = new QLabel(label + QLatin1Char(':'), m_customPropsWidget);
+            m_customPropsLayout->addRow(lblW, rowContainer);
+            trackRow(lblW, rowContainer);
+            ++addedCount;
+        } else if (type == QLatin1String("color")) {
+            const QColor col = parseWeColor(currentVal.toString());
+            auto *btn = new QPushButton(m_customPropsWidget);
+            btn->setFixedHeight(24);
+            btn->setStyleSheet(QStringLiteral("background:%1; border:1px solid #4b5d73;").arg(col.name()));
+            connect(btn, &QPushButton::clicked, this, [this, btn, emitPropertyUpdate]() {
+                const QColor picked = QColorDialog::getColor(Qt::cyan, this, QStringLiteral("Renk Seç"));
+                if (picked.isValid()) {
+                    btn->setStyleSheet(QStringLiteral("background:%1; border:1px solid #4b5d73;").arg(picked.name()));
+                    emitPropertyUpdate(formatWeColor(picked));
+                }
+            });
+            auto *lblW = new QLabel(label + QLatin1Char(':'), m_customPropsWidget);
+            m_customPropsLayout->addRow(lblW, btn);
+            trackRow(lblW, btn);
+            ++addedCount;
+        } else if (type == QLatin1String("combo")) {
+            auto *combo = new QComboBox(m_customPropsWidget);
+            combo->setSizeAdjustPolicy(QComboBox::AdjustToMinimumContentsLengthWithIcon);
+            combo->setMinimumContentsLength(10);
+            const QJsonArray opts = def.value(QStringLiteral("options")).toArray();
+            for (const QJsonValue &ov : opts) {
+                const QJsonObject oo = ov.toObject();
+                combo->addItem(oo.value(QStringLiteral("label")).toString(),
+                               oo.value(QStringLiteral("value")).toVariant());
+            }
+            int idx = combo->findData(currentVal.toVariant());
+            if (idx >= 0) combo->setCurrentIndex(idx);
+            connect(combo, &QComboBox::currentIndexChanged, this, [combo, emitPropertyUpdate]() {
+                emitPropertyUpdate(QJsonValue::fromVariant(combo->currentData()));
+            });
+            auto *lblW = new QLabel(label + QLatin1Char(':'), m_customPropsWidget);
+            m_customPropsLayout->addRow(lblW, combo);
+            trackRow(lblW, combo);
+            ++addedCount;
+        } else if (type == QLatin1String("textinput")) {
+            auto *edit = new QLineEdit(currentVal.toString(), m_customPropsWidget);
+            connect(edit, &QLineEdit::editingFinished, this, [edit, emitPropertyUpdate]() {
+                emitPropertyUpdate(edit->text());
+            });
+            auto *lblW = new QLabel(label + QLatin1Char(':'), m_customPropsWidget);
+            m_customPropsLayout->addRow(lblW, edit);
+            trackRow(lblW, edit);
+            ++addedCount;
+        }
+    }
+
+    refreshConditions();
+
+    const bool hasAny = addedCount > 0;
+    m_customPropsSectionLbl->setVisible(hasAny);
+    m_customPropsWidget->setVisible(hasAny);
+    m_resetPropsBtn->setVisible(hasAny);
+    m_copyJsonBtn->setVisible(hasAny);
+}
+
+void MainWindow::onCardClicked(const WallpaperItem &item) {
+    m_selectedItem = item;
+    const QString selKey = itemKey(item);
+    for (WallpaperCard *c : m_cards) {
+        c->setSelected(itemKey(c->item()) == selKey);
+    }
+    updateInspector(item);
+}
+
+void MainWindow::updateInspector(const WallpaperItem &item) {
+    m_titleLabel->setText(item.title);
+    const BackendMode resolved = m_manager->resolveBackendMode(item, BackendMode::Auto);
+    QString routeHint;
+    switch (resolved) {
+    case BackendMode::NativeMpv: routeHint = QStringLiteral("Native libmpv GPU"); break;
+    case BackendMode::NativeWeb: routeHint = QStringLiteral("Native Chromium GPU"); break;
+    case BackendMode::ProtonBridge: routeHint = L("engine.proton"); break;
+    case BackendMode::NativeScene: routeHint = QStringLiteral("linux-wallpaperengine"); break;
+    default: routeHint = L("engine.auto"); break;
+    }
+
+    QString typeStr;
+    switch (item.type) {
+    case WallpaperType::Video: typeStr = L("type.video"); break;
+    case WallpaperType::Web: typeStr = L("type.web"); break;
+    case WallpaperType::Scene: typeStr = L("type.scene"); break;
+    case WallpaperType::Application: typeStr = L("type.app"); break;
+    default: typeStr = wallpaperTypeToTr(item.type); break;
+    }
+
+    QString ratingStr;
+    switch (item.ageRating) {
+    case AgeRating::Everyone: ratingStr = L("age.everyone"); break;
+    case AgeRating::Questionable: ratingStr = L("age.questionable"); break;
+    case AgeRating::Mature: ratingStr = L("age.mature"); break;
+    }
+
+    m_metaLabel->setText(QStringLiteral("%1  •  %2  •  %3\n%4 %5  •  ID: %6")
+                             .arg(typeStr,
+                                  formatFileSize(item.sizeBytes),
+                                  ratingStr,
+                                  L("prop.backend"),
+                                  routeHint,
+                                  item.id));
+
+    if (!item.tags.isEmpty()) {
+        m_tagsBadgeLabel->setText(item.tags.join(QStringLiteral("  •  ")));
+        m_tagsBadgeLabel->show();
+    } else {
+        m_tagsBadgeLabel->hide();
+    }
+
+    if (!item.previewPath.isEmpty() && QFileInfo::exists(item.previewPath)) {
+        QPixmap raw(item.previewPath);
+        if (!raw.isNull()) {
+            const QPixmap scaled = raw.scaled(m_previewLabel->size(),
+                                              Qt::KeepAspectRatioByExpanding,
+                                              Qt::SmoothTransformation);
+            const int x = qMax(0, (scaled.width() - m_previewLabel->width()) / 2);
+            const int y = qMax(0, (scaled.height() - m_previewLabel->height()) / 2);
+            m_previewLabel->setPixmap(scaled.copy(x, y,
+                                                  qMin(m_previewLabel->width(), scaled.width()),
+                                                  qMin(m_previewLabel->height(), scaled.height())));
+        }
+    } else {
+        m_previewLabel->setPixmap(QPixmap());
+        m_previewLabel->setText(wallpaperTypeToTr(item.type));
+    }
+
+    const bool isFav = m_manager->config().favorites.contains(itemKey(item));
+    m_favBtn->setText(isFav ? L("btn.fav_rem") : L("btn.fav_add"));
+    m_favBtn->setEnabled(item.isValid());
+    m_openDirBtn->setEnabled(!item.dirPath.isEmpty());
+    m_applyBtn->setEnabled(item.isValid());
+
+    rebuildCustomPropertiesUi(item);
+}
+
+QScreen *MainWindow::selectedScreen() const {
+    const QString name = m_screenCombo->currentData().toString();
+    for (QScreen *s : QGuiApplication::screens()) {
+        if (s->name() == name) return s;
+    }
+    return QGuiApplication::primaryScreen();
+}
+
+ScreenWallpaperConfig MainWindow::currentScreenConfig() const {
+    ScreenWallpaperConfig cfg;
+    cfg.backendMode = static_cast<BackendMode>(m_backendCombo->currentData().toInt());
+    cfg.scaleMode = static_cast<ScaleMode>(m_scaleCombo->currentData().toInt());
+    cfg.fpsLimit = m_fpsSpin->value();
+    cfg.muted = m_muteCheck->isChecked();
+    cfg.volume = m_volumeSlider->value();
+    cfg.playbackSpeed = m_speedSlider->value() / 100.0;
+    cfg.flipHorizontal = m_flipCheck->isChecked();
+    return cfg;
+}
+
+void MainWindow::onApplyClicked() {
+    if (!m_selectedItem.isValid()) return;
+    m_manager->applyWallpaper(selectedScreen(), m_selectedItem, currentScreenConfig());
+}
+
+void MainWindow::onToggleFavorite() {
+    if (!m_selectedItem.isValid()) return;
+    const QString key = itemKey(m_selectedItem);
+    auto &favs = m_manager->config().favorites;
+    if (favs.contains(key)) favs.remove(key);
+    else favs.insert(key);
+    m_manager->saveConfig();
+    updateTabCounts();
+    updateInspector(m_selectedItem);
+    if (m_currentTab == 1) {
+        rebuildGrid();
+    } else {
+        for (WallpaperCard *c : m_cards) {
+            if (itemKey(c->item()) == key) c->setFavorite(favs.contains(key));
+        }
+    }
+}
+
+void MainWindow::onOpenFolder() {
+    if (!m_selectedItem.dirPath.isEmpty()) {
+        openHostUrl(QUrl::fromLocalFile(m_selectedItem.dirPath));
+    }
+}
+
+void MainWindow::onStopScreenClicked() {
+    if (QScreen *scr = selectedScreen()) {
+        m_manager->stopScreen(scr->name());
+        statusBar()->showMessage(scr->name() + QStringLiteral(" durduruldu."));
+    }
+}
+
+void MainWindow::onAddCustomFolder() {
+    const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Duvar Kağıdı Klasörü Seç"));
+    if (dir.isEmpty()) return;
+    if (!m_manager->config().customDirs.contains(dir)) {
+        m_manager->config().customDirs.append(dir);
+        m_manager->saveConfig();
+    }
+    refreshLibrary();
+}
+
+void MainWindow::onTogglePauseAll() {
+    m_allPaused = !m_allPaused;
+    m_manager->setPausedAll(m_allPaused);
+    m_pauseBtn->setText(m_allPaused ? L("btn.resume") : L("btn.pause"));
+}
+
+void MainWindow::onOpenSettings() {
+    SettingsDialog dlg(m_manager, this);
+    connect(&dlg, &SettingsDialog::customFoldersChanged, this, &MainWindow::refreshLibrary);
+    connect(&dlg, &SettingsDialog::languageChanged, this, &MainWindow::retranslateUi);
+    dlg.exec();
+}
+
+void MainWindow::onResetCustomProperties() {
+    if (!m_selectedItem.isValid()) return;
+    const QString key = itemKey(m_selectedItem);
+    QJsonObject defaults;
+    for (auto it = m_selectedItem.properties.begin(); it != m_selectedItem.properties.end(); ++it) {
+        if (!it.value().isObject()) continue;
+        const QJsonObject def = it.value().toObject();
+        const QString type = def.value(QStringLiteral("type")).toString().toLower();
+        if (type == QLatin1String("text")) continue;
+        QJsonObject entry;
+        entry.insert(QStringLiteral("value"), def.value(QStringLiteral("value")));
+        defaults.insert(it.key(), entry);
+    }
+    const QString scrName = selectedScreen() ? selectedScreen()->name() : QString();
+    if (!defaults.isEmpty()) {
+        m_manager->applyCustomProperties(scrName, key, defaults);
+    }
+    m_manager->config().wallpaperProperties.remove(key);
+    m_manager->saveConfig();
+    rebuildCustomPropertiesUi(m_selectedItem);
+    statusBar()->showMessage(QStringLiteral("Özellikler varsayılana sıfırlandı."), 4000);
+}
+
+void MainWindow::onCopyPropertiesJson() {
+    if (!m_selectedItem.isValid()) return;
+    const QString key = itemKey(m_selectedItem);
+    const QJsonObject obj = m_manager->config().wallpaperProperties.value(key, m_selectedItem.properties);
+    QApplication::clipboard()->setText(QString::fromUtf8(QJsonDocument(obj).toJson(QJsonDocument::Indented)));
+    statusBar()->showMessage(QStringLiteral("Özellik JSON panoya kopyalandı."), 4000);
+}
+
+void MainWindow::closeEvent(QCloseEvent *event) {
+    if (m_trayIcon && m_trayIcon->isVisible() && m_manager->config().minimizeToTray) {
+        hide();
+        m_trayIcon->showMessage(
+            QStringLiteral("Wayloom"),
+            QStringLiteral("Sistem tepsisinde çalışmaya devam ediyor."),
+            QSystemTrayIcon::Information, 2500);
+        event->ignore();
+        return;
+    }
+    m_manager->stopAll();
+    QMainWindow::closeEvent(event);
+}
+
+void MainWindow::resizeEvent(QResizeEvent *event) {
+    QMainWindow::resizeEvent(event);
+    if (!m_allItems.isEmpty() && m_currentTab != 2 && m_resizeTimer) {
+        const int vpW = m_gridScroll->viewport()->width();
+        if (qAbs(vpW - m_lastViewportW) > 12) {
+            m_resizeTimer->start();
+        }
+    }
+}
+
+} // namespace wayloom

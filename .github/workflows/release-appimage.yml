@@ -1,0 +1,130 @@
+name: Build & Release AppImage
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version string (e.g. 0.3.0)'
+        required: false
+        default: '0.3.0'
+
+permissions:
+  contents: write
+
+jobs:
+  build-appimage:
+    runs-on: ubuntu-24.04
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install system build & runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential cmake ninja-build pkg-config git curl ca-certificates \
+            patchelf desktop-file-utils file libfuse2t64 \
+            libmpv-dev \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-plugins-base gstreamer1.0-pipewire \
+            libpipewire-0.3-modules libspa-0.2-modules \
+            libx11-dev libxext-dev libxcomposite-dev libxfixes-dev \
+            libgl-dev libegl-dev libvulkan-dev libxkbcommon-dev \
+            libwayland-dev wayland-protocols libwayland-bin \
+            libnss3 libnspr4 libasound2t64 libdbus-1-dev libfontconfig1-dev \
+            libxcb-cursor0 libxcb-icccm4 libxcb-image0 libxcb-keysyms1 \
+            libxcb-randr0 libxcb-render-util0 libxcb-shape0 libxcb-xinerama0 \
+            libxcb-xkb1 libxkbcommon-x11-0
+
+      - name: Install Qt 6.8.3 (Wayland + WebEngine)
+        uses: jurplel/install-qt-action@v4
+        with:
+          version: '6.8.3'
+          host: 'linux'
+          target: 'desktop'
+          arch: 'linux_gcc_64'
+          modules: 'qtwebengine qtwebchannel qtpositioning qtserialport'
+          aqtversion: '==3.3.*'
+
+      - name: Build & install KDE Extra CMake Modules (ECM v6.8.0)
+        run: |
+          git clone --depth 1 --branch v6.8.0 https://invent.kde.org/frameworks/extra-cmake-modules.git /tmp/ecm
+          cmake -S /tmp/ecm -B /tmp/ecm/build -G Ninja \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DBUILD_HTML_DOCS=OFF -DBUILD_MAN_DOCS=OFF -DBUILD_QTHELP_DOCS=OFF -DBUILD_TESTING=OFF
+          cmake --build /tmp/ecm/build
+          sudo cmake --install /tmp/ecm/build
+
+      - name: Build & install LayerShellQt (v6.2.5 for Qt 6)
+        run: |
+          QT_PREFIX="$(qmake -query QT_INSTALL_PREFIX)"
+          git clone --depth 1 --branch v6.2.5 https://invent.kde.org/plasma/layer-shell-qt.git /tmp/layer-shell-qt
+          cmake -S /tmp/layer-shell-qt -B /tmp/layer-shell-qt/build -G Ninja \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX=/usr/local \
+            -DCMAKE_PREFIX_PATH="${QT_PREFIX};/usr/local" \
+            -DBUILD_WITH_QT6=ON \
+            -DBUILD_TESTING=OFF
+          cmake --build /tmp/layer-shell-qt/build -j"$(nproc)"
+          sudo cmake --install /tmp/layer-shell-qt/build
+          sudo ldconfig
+
+      - name: Build Wayloom AppImage
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            VER="${GITHUB_REF_NAME#v}"
+          else
+            VER="${{ github.event.inputs.version || '0.3.0' }}"
+          fi
+          echo "RELEASE_VERSION=$VER" >> "$GITHUB_ENV"
+          chmod +x scripts/build-appimage.sh
+          VERSION="$VER" ./scripts/build-appimage.sh
+          sha256sum "Wayloom-${VER}-x86_64.AppImage" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Smoke-test built AppImage
+        run: |
+          APPIMG="./Wayloom-${RELEASE_VERSION}-x86_64.AppImage"
+          chmod +x "$APPIMG"
+          QT_QPA_PLATFORM=offscreen APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMG" --version
+          QT_QPA_PLATFORM=offscreen APPIMAGE_EXTRACT_AND_RUN=1 "$APPIMG" --scan
+          # Verify critical bundled plugins exist inside the AppImage
+          "$APPIMG" --appimage-extract >/dev/null
+          test -f squashfs-root/usr/plugins/wayland-shell-integration/liblayer-shell.so
+          test -f squashfs-root/usr/lib/gstreamer-1.0/libgstpipewire.so
+          test -x squashfs-root/usr/libexec/QtWebEngineProcess
+          rm -rf squashfs-root
+
+      - name: Upload AppImage build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Wayloom-${{ env.RELEASE_VERSION }}-x86_64-AppImage
+          path: |
+            Wayloom-${{ env.RELEASE_VERSION }}-x86_64.AppImage
+            SHA256SUMS.txt
+
+      - name: Publish GitHub Release (on tag push)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: "Wayloom ${{ github.ref_name }}"
+          generate_release_notes: true
+          body: |
+            ## Wayloom ${{ github.ref_name }} — Hybrid Wayland Wallpaper Player
+
+            ### Quick Start (AppImage — Recommended)
+            ```bash
+            chmod +x Wayloom-${{ env.RELEASE_VERSION }}-x86_64.AppImage
+            ./Wayloom-${{ env.RELEASE_VERSION }}-x86_64.AppImage
+            ```
+
+            > **Requirements for Steam Workshop Scene/Application wallpapers:**
+            > - Legitimate Steam installation of Wallpaper Engine
+            > - `gamescope`, `umu-launcher` (or Steam Proton), and PipeWire (`gstreamer1.0-pipewire` / `gst-plugin-pipewire`)
+          files: |
+            Wayloom-${{ env.RELEASE_VERSION }}-x86_64.AppImage
+            SHA256SUMS.txt

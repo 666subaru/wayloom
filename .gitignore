@@ -1,0 +1,14 @@
+build/
+build-appimage/
+AppDir/
+.appimage-tools/
+*.AppImage
+SHA256SUMS.txt
+cmake-build-*/
+.cache/
+compile_commands.json
+*.user
+*.autosave
+.directory
+.DS_Store
+walpaper engine orginal ekran goruntuler/

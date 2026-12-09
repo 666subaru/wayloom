@@ -1,0 +1,233 @@
+#include "WebEngineBackend.h"
+
+#include <QDir>
+#include <QFileInfo>
+#include <QJsonDocument>
+#include <QMutex>
+#include <QUrl>
+#include <QWebEnginePage>
+#include <QWebEngineProfile>
+#include <QWebEngineScript>
+#include <QWebEngineScriptCollection>
+#include <QWebEngineSettings>
+#include <QWebEngineUrlRequestInfo>
+#include <QWebEngineUrlRequestInterceptor>
+
+namespace wayloom {
+
+// Sandboxes local Web wallpapers so they can ONLY read files inside their own directory
+// and cannot exfiltrate local files over network requests.
+class WallpaperRequestInterceptor : public QWebEngineUrlRequestInterceptor {
+public:
+    explicit WallpaperRequestInterceptor(QObject *parent = nullptr)
+        : QWebEngineUrlRequestInterceptor(parent) {}
+
+    void setAllowedRootDir(const QString &dirPath) {
+        QMutexLocker lock(&m_mutex);
+        const QString canon = QFileInfo(dirPath).canonicalFilePath();
+        m_allowedPrefix = canon.isEmpty() ? QString() : (canon + QLatin1Char('/'));
+    }
+
+    void interceptRequest(QWebEngineUrlRequestInfo &info) override {
+        const QUrl url = info.requestUrl();
+        const QString scheme = url.scheme().toLower();
+        if (scheme == QLatin1String("about") || scheme == QLatin1String("data") || scheme == QLatin1String("blob")) {
+            return;
+        }
+        if (scheme == QLatin1String("file")) {
+            QMutexLocker lock(&m_mutex);
+            if (m_allowedPrefix.isEmpty()) {
+                info.block(true);
+                return;
+            }
+            const QString reqPath = QFileInfo(url.toLocalFile()).canonicalFilePath();
+            if (reqPath.isEmpty() || !reqPath.startsWith(m_allowedPrefix)) {
+                info.block(true);
+            }
+            return;
+        }
+        // Block arbitrary external network calls from untrusted local file:// web wallpapers
+        info.block(true);
+    }
+
+private:
+    QMutex m_mutex;
+    QString m_allowedPrefix;
+};
+
+WebEngineBackend::WebEngineBackend(QObject *parent)
+    : WallpaperBackend(parent)
+    , m_profile(new QWebEngineProfile(this)) // Off-the-record ephemeral profile
+    , m_interceptor(new WallpaperRequestInterceptor(this))
+    , m_view(new QWebEngineView()) {
+    m_profile->setUrlRequestInterceptor(m_interceptor);
+    auto *page = new QWebEnginePage(m_profile, m_view);
+    m_view->setPage(page);
+    m_view->setContextMenuPolicy(Qt::NoContextMenu);
+
+    page->setBackgroundColor(Qt::black);
+    page->setAudioMuted(true);
+
+    auto *settings = m_view->settings();
+    settings->setAttribute(QWebEngineSettings::LocalContentCanAccessFileUrls, true);
+    settings->setAttribute(QWebEngineSettings::LocalContentCanAccessRemoteUrls, false);
+    settings->setAttribute(QWebEngineSettings::PlaybackRequiresUserGesture, false);
+    settings->setAttribute(QWebEngineSettings::WebGLEnabled, true);
+    settings->setAttribute(QWebEngineSettings::Accelerated2dCanvasEnabled, true);
+    settings->setAttribute(QWebEngineSettings::ShowScrollBars, false);
+    settings->setAttribute(QWebEngineSettings::JavascriptCanOpenWindows, false);
+    settings->setAttribute(QWebEngineSettings::JavascriptCanAccessClipboard, false);
+
+    installWallpaperEngineShim();
+
+    connect(m_view, &QWebEngineView::loadFinished, this, [this](bool ok) {
+        if (ok) {
+            dispatchProperties();
+        } else {
+            Q_EMIT errorOccurred(QStringLiteral("Failed to load web wallpaper page"));
+        }
+    });
+}
+
+WebEngineBackend::~WebEngineBackend() {
+    stop();
+}
+
+void WebEngineBackend::installWallpaperEngineShim() {
+    QWebEngineScript shim;
+    shim.setName(QStringLiteral("wayloom_we_api_shim"));
+    shim.setInjectionPoint(QWebEngineScript::DocumentCreation);
+    shim.setWorldId(QWebEngineScript::MainWorld);
+    shim.setRunsOnSubFrames(false);
+    shim.setSourceCode(QStringLiteral(R"js(
+        (function() {
+            window.__wayloomAudioListeners = [];
+            window.wallpaperRegisterAudioListener = function(callback) {
+                if (typeof callback === 'function') {
+                    window.__wayloomAudioListeners.push(callback);
+                }
+            };
+            window.wallpaperRequestRandomFileForProperty = function(prop, callback) {
+                if (typeof callback === 'function') callback(prop, '');
+            };
+            // Provide a gentle silent 128-band audio tick so audio-reactive web wallpapers stay alive
+            setInterval(function() {
+                if (window.__wayloomAudioListeners.length > 0) {
+                    var silent = new Array(128).fill(0.0);
+                    for (var i = 0; i < window.__wayloomAudioListeners.length; i++) {
+                        try { window.__wayloomAudioListeners[i](silent); } catch (e) {}
+                    }
+                }
+            }, 33);
+        })();
+    )js"));
+
+    m_view->page()->scripts().insert(shim);
+}
+
+void WebEngineBackend::dispatchProperties() {
+    if (!m_view || !m_view->page()) {
+        return;
+    }
+
+    // Encode JSON via Base64 so untrusted property strings can never break out of JS syntax
+    const QByteArray jsonUtf8 = QJsonDocument(m_properties).toJson(QJsonDocument::Compact);
+    const QString b64 = QString::fromLatin1(jsonUtf8.toBase64());
+    const QString script = QStringLiteral(R"js(
+        (function() {
+            if (window.wallpaperPropertyListener) {
+                if (typeof window.wallpaperPropertyListener.applyGeneralProperties === 'function') {
+                    try { window.wallpaperPropertyListener.applyGeneralProperties({ fps: %1 }); } catch (e) {}
+                }
+                if (typeof window.wallpaperPropertyListener.applyUserProperties === 'function') {
+                    try {
+                        var bin = atob('%2');
+                        var bytes = new Uint8Array(bin.length);
+                        for (var i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+                        var props = JSON.parse(new TextDecoder('utf-8').decode(bytes));
+                        window.wallpaperPropertyListener.applyUserProperties(props);
+                    } catch (e) {}
+                }
+            }
+        })();
+    )js").arg(m_fpsLimit).arg(b64);
+
+    m_view->page()->runJavaScript(script);
+}
+
+bool WebEngineBackend::start(const WallpaperItem &item, const QSize &targetSize) {
+    Q_UNUSED(targetSize);
+    const QFileInfo fi(item.filePath);
+    if (!fi.exists() || !fi.isFile()) {
+        Q_EMIT errorOccurred(QStringLiteral("Web wallpaper entry file not found: ") + item.filePath);
+        return false;
+    }
+
+    const QString rootDir = !item.dirPath.isEmpty() ? item.dirPath : fi.absolutePath();
+    m_interceptor->setAllowedRootDir(rootDir);
+
+    m_properties = item.properties;
+    m_view->load(QUrl::fromLocalFile(fi.canonicalFilePath()));
+    Q_EMIT statusMessage(QStringLiteral("Loading native web wallpaper: ") + item.title);
+    return true;
+}
+
+void WebEngineBackend::stop() {
+    if (m_view) {
+        m_view->setUrl(QUrl(QStringLiteral("about:blank")));
+    }
+}
+
+void WebEngineBackend::setPaused(bool paused) {
+    if (!m_view || !m_view->page()) {
+        return;
+    }
+    m_view->page()->setLifecycleState(
+        paused ? QWebEnginePage::LifecycleState::Frozen
+               : QWebEnginePage::LifecycleState::Active
+    );
+}
+
+void WebEngineBackend::setVolume(int volume) {
+    if (!m_view || !m_view->page()) {
+        return;
+    }
+    const double normalized = qBound(0.0, volume / 100.0, 1.0);
+    const QString js = QStringLiteral(
+        "document.querySelectorAll('audio,video').forEach(el => { el.volume = %1; });"
+    ).arg(normalized, 0, 'f', 2);
+    m_view->page()->runJavaScript(js);
+}
+
+void WebEngineBackend::setMuted(bool muted) {
+    m_muted = muted;
+    if (m_view && m_view->page()) {
+        m_view->page()->setAudioMuted(muted);
+    }
+}
+
+void WebEngineBackend::setScaleMode(ScaleMode mode) {
+    Q_UNUSED(mode);
+}
+
+void WebEngineBackend::setFpsLimit(int fps) {
+    m_fpsLimit = qBound(10, fps, 144);
+    dispatchProperties();
+}
+
+void WebEngineBackend::setFlipHorizontal(bool flip) {
+    if (!m_view || !m_view->page()) return;
+    const QString js = flip
+        ? QStringLiteral("document.documentElement.style.transform = 'scaleX(-1)';")
+        : QStringLiteral("document.documentElement.style.transform = '';");
+    m_view->page()->runJavaScript(js);
+}
+
+void WebEngineBackend::applyCustomProperties(const QJsonObject &props) {
+    for (auto it = props.begin(); it != props.end(); ++it) {
+        m_properties.insert(it.key(), it.value());
+    }
+    dispatchProperties();
+}
+
+} // namespace wayloom

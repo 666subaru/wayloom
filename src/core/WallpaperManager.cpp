@@ -1,0 +1,405 @@
+#include "WallpaperManager.h"
+
+#include "WorkshopScanner.h"
+#include "backends/MpvVideoBackend.h"
+#include "backends/NativeSceneBackend.h"
+#include "backends/ProtonBridgeBackend.h"
+#include "backends/WebEngineBackend.h"
+
+#include <QFileInfo>
+#include <QGuiApplication>
+#include <QRandomGenerator>
+
+namespace wayloom {
+
+WallpaperManager::WallpaperManager(QObject *parent)
+    : QObject(parent)
+    , m_env(ProtonFinder::detect())
+    , m_hw(HardwareDetector::detect())
+    , m_config(ConfigManager::load())
+    , m_powerTimer(new QTimer(this))
+    , m_playlistTimer(new QTimer(this)) {
+    connect(m_powerTimer, &QTimer::timeout, this, &WallpaperManager::onPowerMonitorTick);
+    m_powerTimer->start(8000);
+
+    connect(m_playlistTimer, &QTimer::timeout, this, &WallpaperManager::nextPlaylistItem);
+}
+
+WallpaperManager::~WallpaperManager() {
+    stopPlaylist();
+    stopAll();
+}
+
+void WallpaperManager::saveConfig() {
+    ConfigManager::save(m_config);
+}
+
+void WallpaperManager::applyAutoHardwarePreset() {
+    m_hw = HardwareDetector::detect();
+    m_config.qualityPreset = m_hw.recommendedQuality;
+    m_config.onBatteryAction = m_hw.recommendedPauseOnBattery ? QStringLiteral("fps30") : QStringLiteral("keep");
+    m_config.preferredGpuPciId.clear(); // Auto prefer dGPU if present
+
+    for (auto it = m_config.screens.begin(); it != m_config.screens.end(); ++it) {
+        it.value().fpsLimit = m_hw.recommendedFps;
+    }
+    for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it) {
+        if (it.value().backend) {
+            it.value().backend->setFpsLimit(m_hw.recommendedFps);
+        }
+    }
+    saveConfig();
+    Q_EMIT statusChanged(QStringLiteral("Otomatik donanım ayarı uygulandı: %1 • %2 FPS")
+                             .arg(m_hw.recommendedQuality.toUpper())
+                             .arg(m_hw.recommendedFps));
+}
+
+QString WallpaperManager::resolvePreferredGpuPciId() const {
+    if (!m_config.preferredGpuPciId.isEmpty()) {
+        return m_config.preferredGpuPciId;
+    }
+    // Prefer discrete GPU automatically if available
+    for (const auto &g : m_hw.gpus) {
+        if (g.discrete && !g.pciId.isEmpty()) {
+            return g.pciId;
+        }
+    }
+    return {};
+}
+
+BackendMode WallpaperManager::resolveBackendMode(const WallpaperItem &item, BackendMode requested) const {
+    if (requested != BackendMode::Auto) {
+        return requested;
+    }
+
+    switch (item.type) {
+    case WallpaperType::Video:
+        return BackendMode::NativeMpv;
+    case WallpaperType::Web:
+        return BackendMode::NativeWeb;
+    case WallpaperType::Scene:
+        if (m_env.hasProtonBridgePrereqs()) {
+            return BackendMode::ProtonBridge;
+        }
+        if (!m_env.linuxWallpaperEnginePath.isEmpty()) {
+            return BackendMode::NativeScene;
+        }
+        return BackendMode::ProtonBridge;
+    case WallpaperType::Application:
+        return BackendMode::ProtonBridge;
+    default:
+        return BackendMode::NativeMpv;
+    }
+}
+
+bool WallpaperManager::applyWallpaper(QScreen *screen, const WallpaperItem &item, const ScreenWallpaperConfig &cfg) {
+    if (!screen) {
+        screen = QGuiApplication::primaryScreen();
+    }
+    if (!screen || !item.isValid()) {
+        Q_EMIT errorOccurred(QStringLiteral("Invalid screen or wallpaper item."));
+        return false;
+    }
+
+    const QString screenName = screen->name();
+    stopScreen(screenName);
+
+    const BackendMode mode = resolveBackendMode(item, cfg.backendMode);
+    WallpaperBackend *backend = nullptr;
+
+    switch (mode) {
+    case BackendMode::NativeMpv:
+        backend = new MpvVideoBackend(this);
+        break;
+    case BackendMode::NativeWeb:
+        backend = new WebEngineBackend(this);
+        break;
+    case BackendMode::NativeScene:
+        backend = new NativeSceneBackend(m_env.linuxWallpaperEnginePath, screenName, this);
+        break;
+    case BackendMode::ProtonBridge:
+    case BackendMode::Auto:
+        backend = new ProtonBridgeBackend(
+            m_env, screenName, m_config.preferredProton,
+            resolvePreferredGpuPciId(), m_config.useHeadlessGamescope, this);
+        break;
+    }
+
+    connect(backend, &WallpaperBackend::statusMessage, this, &WallpaperManager::statusChanged);
+    connect(backend, &WallpaperBackend::errorOccurred, this, &WallpaperManager::errorOccurred);
+
+    backend->setScaleMode(cfg.scaleMode);
+    backend->setVolume(cfg.volume);
+    backend->setMuted(cfg.muted);
+    backend->setFpsLimit(cfg.fpsLimit);
+    backend->setPlaybackSpeed(cfg.playbackSpeed);
+    backend->setFlipHorizontal(cfg.flipHorizontal);
+
+    LayerHostWindow *host = nullptr;
+    if (backend->widget() != nullptr) {
+        host = new LayerHostWindow(screen);
+        host->setContentWidget(backend->widget());
+        host->presentOnBackground();
+    }
+
+    const QSize targetPx = screen->size() * screen->devicePixelRatio();
+    if (!backend->start(item, targetPx)) {
+        if (host) {
+            host->close();
+            host->deleteLater();
+        }
+        backend->deleteLater();
+        return false;
+    }
+
+    // Apply saved custom properties if any
+    const QString itemKey = !item.dirPath.isEmpty() ? item.dirPath : item.filePath;
+    if (m_config.wallpaperProperties.contains(itemKey)) {
+        backend->applyCustomProperties(m_config.wallpaperProperties.value(itemKey));
+    }
+
+    ActiveScreenSession session;
+    session.hostWindow = host;
+    session.backend = backend;
+    session.item = item;
+    session.resolvedMode = mode;
+    m_sessions.insert(screenName, session);
+
+    ScreenWallpaperConfig persisted = cfg;
+    persisted.wallpaperDir = item.dirPath;
+    persisted.filePath = item.filePath;
+    m_config.screens.insert(screenName, persisted);
+    saveConfig();
+
+    Q_EMIT statusChanged(QStringLiteral("[%1] %2 → %3")
+                             .arg(screenName, item.title, backend->backendName()));
+    return true;
+}
+
+void WallpaperManager::stopScreen(const QString &screenName) {
+    auto it = m_sessions.find(screenName);
+    if (it == m_sessions.end()) {
+        return;
+    }
+
+    ActiveScreenSession session = it.value();
+    m_sessions.erase(it);
+
+    if (session.backend) {
+        session.backend->stop();
+        session.backend->deleteLater();
+    }
+    if (session.hostWindow) {
+        session.hostWindow->clearContentWidget();
+        session.hostWindow->close();
+        session.hostWindow->deleteLater();
+    }
+}
+
+void WallpaperManager::stopAll() {
+    const QStringList keys = m_sessions.keys();
+    for (const QString &k : keys) {
+        stopScreen(k);
+    }
+}
+
+void WallpaperManager::setPausedAll(bool paused) {
+    for (auto &s : m_sessions) {
+        if (s.backend) {
+            s.backend->setPaused(paused);
+        }
+    }
+}
+
+void WallpaperManager::setMuted(const QString &screenName, bool muted) {
+    if (auto it = m_sessions.find(screenName); it != m_sessions.end() && it->backend) {
+        it->backend->setMuted(muted);
+    }
+    if (m_config.screens.contains(screenName)) {
+        m_config.screens[screenName].muted = muted;
+        saveConfig();
+    }
+}
+
+void WallpaperManager::setVolume(const QString &screenName, int volume) {
+    if (auto it = m_sessions.find(screenName); it != m_sessions.end() && it->backend) {
+        it->backend->setVolume(volume);
+    }
+    if (m_config.screens.contains(screenName)) {
+        m_config.screens[screenName].volume = volume;
+        saveConfig();
+    }
+}
+
+void WallpaperManager::setScaleMode(const QString &screenName, ScaleMode mode) {
+    if (auto it = m_sessions.find(screenName); it != m_sessions.end() && it->backend) {
+        it->backend->setScaleMode(mode);
+    }
+    if (m_config.screens.contains(screenName)) {
+        m_config.screens[screenName].scaleMode = mode;
+        saveConfig();
+    }
+}
+
+void WallpaperManager::setFpsLimit(const QString &screenName, int fps) {
+    if (auto it = m_sessions.find(screenName); it != m_sessions.end() && it->backend) {
+        it->backend->setFpsLimit(fps);
+    }
+    if (m_config.screens.contains(screenName)) {
+        m_config.screens[screenName].fpsLimit = fps;
+        saveConfig();
+    }
+}
+
+void WallpaperManager::setPlaybackSpeed(const QString &screenName, double speed) {
+    if (auto it = m_sessions.find(screenName); it != m_sessions.end() && it->backend) {
+        it->backend->setPlaybackSpeed(speed);
+    }
+    if (m_config.screens.contains(screenName)) {
+        m_config.screens[screenName].playbackSpeed = speed;
+        saveConfig();
+    }
+}
+
+void WallpaperManager::setFlipHorizontal(const QString &screenName, bool flip) {
+    if (auto it = m_sessions.find(screenName); it != m_sessions.end() && it->backend) {
+        it->backend->setFlipHorizontal(flip);
+    }
+    if (m_config.screens.contains(screenName)) {
+        m_config.screens[screenName].flipHorizontal = flip;
+        saveConfig();
+    }
+}
+
+void WallpaperManager::applyCustomProperties(const QString &screenName,
+                                             const QString &itemKey,
+                                             const QJsonObject &props) {
+    m_config.wallpaperProperties.insert(itemKey, props);
+    saveConfig();
+
+    if (auto it = m_sessions.find(screenName); it != m_sessions.end() && it->backend) {
+        const QString activeKey = !it->item.dirPath.isEmpty() ? it->item.dirPath : it->item.filePath;
+        if (activeKey == itemKey) {
+            it->backend->applyCustomProperties(props);
+        }
+    }
+}
+
+void WallpaperManager::startPlaylist(const QString &screenName) {
+    if (m_config.playlist.items.isEmpty()) {
+        Q_EMIT errorOccurred(QStringLiteral("Oynatma listesi boş."));
+        return;
+    }
+    m_playlistScreen = screenName;
+    m_config.playlist.active = true;
+    saveConfig();
+
+    const int intervalMs = qMax(1, m_config.playlist.intervalMinutes) * 60 * 1000;
+    m_playlistTimer->start(intervalMs);
+    nextPlaylistItem();
+    Q_EMIT playlistStateChanged(true, m_playlistIndex);
+}
+
+void WallpaperManager::stopPlaylist() {
+    m_playlistTimer->stop();
+    m_config.playlist.active = false;
+    saveConfig();
+    Q_EMIT playlistStateChanged(false, m_playlistIndex);
+}
+
+void WallpaperManager::nextPlaylistItem() {
+    const QStringList &items = m_config.playlist.items;
+    if (items.isEmpty()) {
+        stopPlaylist();
+        return;
+    }
+
+    if (m_config.playlist.shuffle && items.size() > 1) {
+        int next = m_playlistIndex;
+        while (next == m_playlistIndex) {
+            next = static_cast<int>(QRandomGenerator::global()->bounded(items.size()));
+        }
+        m_playlistIndex = next;
+    } else {
+        m_playlistIndex = (m_playlistIndex + 1) % items.size();
+    }
+
+    const QString targetPath = items.at(m_playlistIndex);
+    WorkshopScanner scanner;
+    WallpaperItem item;
+    if (QFileInfo::exists(targetPath + QStringLiteral("/project.json"))) {
+        item = scanner.parseDirectory(targetPath, WallpaperSource::SteamWorkshop);
+    } else if (QFileInfo::exists(targetPath)) {
+        item = scanner.createFromVideoFile(targetPath);
+    }
+
+    if (!item.isValid()) {
+        return;
+    }
+
+    QScreen *targetScreen = QGuiApplication::primaryScreen();
+    for (QScreen *s : QGuiApplication::screens()) {
+        if (s->name() == m_playlistScreen) {
+            targetScreen = s;
+            break;
+        }
+    }
+    const ScreenWallpaperConfig cfg = m_config.screens.value(targetScreen ? targetScreen->name() : QString());
+    applyWallpaper(targetScreen, item, cfg);
+    Q_EMIT playlistStateChanged(m_playlistTimer->isActive(), m_playlistIndex);
+}
+
+void WallpaperManager::onPowerMonitorTick() {
+    if (m_sessions.isEmpty()) return;
+
+    const bool onBatt = HardwareDetector::isOnBatteryPower();
+    if (onBatt && m_config.onBatteryAction == QLatin1String("pause")) {
+        if (!m_pausedByBattery) {
+            m_pausedByBattery = true;
+            setPausedAll(true);
+            Q_EMIT statusChanged(QStringLiteral("Pil gücü algılandı — duvar kağıtları duraklatıldı."));
+        }
+    } else if (onBatt && m_config.onBatteryAction == QLatin1String("fps30")) {
+        for (auto &s : m_sessions) {
+            if (s.backend) s.backend->setFpsLimit(30);
+        }
+    } else if (!onBatt && m_pausedByBattery) {
+        m_pausedByBattery = false;
+        setPausedAll(false);
+        Q_EMIT statusChanged(QStringLiteral("Şarj gücü algılandı — duvar kağıtları devam ediyor."));
+    }
+}
+
+void WallpaperManager::restoreSavedWallpapers() {
+    WorkshopScanner scanner;
+    for (QScreen *scr : QGuiApplication::screens()) {
+        const QString name = scr->name();
+        if (!m_config.screens.contains(name)) {
+            continue;
+        }
+        const ScreenWallpaperConfig cfg = m_config.screens.value(name);
+        WallpaperItem item;
+        if (!cfg.wallpaperDir.isEmpty() && QFileInfo::exists(cfg.wallpaperDir + QStringLiteral("/project.json"))) {
+            item = scanner.parseDirectory(cfg.wallpaperDir, WallpaperSource::SteamWorkshop);
+        } else if (!cfg.filePath.isEmpty() && QFileInfo::exists(cfg.filePath)) {
+            item = scanner.createFromVideoFile(cfg.filePath);
+        }
+        if (item.isValid()) {
+            applyWallpaper(scr, item, cfg);
+        }
+    }
+    if (m_config.playlist.active && !m_config.playlist.items.isEmpty()) {
+        const QString scrName = QGuiApplication::primaryScreen() ? QGuiApplication::primaryScreen()->name() : QString();
+        startPlaylist(scrName);
+    }
+}
+
+QString WallpaperManager::activeBackendLabel(const QString &screenName) const {
+    auto it = m_sessions.find(screenName);
+    if (it != m_sessions.end() && it->backend) {
+        return it->backend->backendName();
+    }
+    return QStringLiteral("Inactive");
+}
+
+} // namespace wayloom

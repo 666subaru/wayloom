@@ -1,0 +1,41 @@
+#pragma once
+
+#include "WallpaperBackend.h"
+
+#include <QLabel>
+#include <QProcess>
+
+namespace wayloom {
+
+class NativeSceneBackend : public WallpaperBackend {
+    Q_OBJECT
+
+public:
+    NativeSceneBackend(const QString &binaryPath, const QString &screenName, QObject *parent = nullptr);
+    ~NativeSceneBackend() override;
+
+    QString backendName() const override { return QStringLiteral("Native Scene (linux-wallpaperengine)"); }
+    QWidget *widget() override { return nullptr; } // linux-wallpaperengine manages its own Wayland layer surface
+
+    bool start(const WallpaperItem &item, const QSize &targetSize) override;
+    void stop() override;
+    void setPaused(bool paused) override;
+    void setVolume(int volume) override;
+    void setMuted(bool muted) override;
+    void setScaleMode(ScaleMode mode) override;
+    void setFpsLimit(int fps) override;
+
+private:
+    void relaunch();
+
+    QString m_binaryPath;
+    QString m_screenName;
+    WallpaperItem m_currentItem;
+    QProcess *m_process = nullptr;
+    int m_volume = 0;
+    bool m_muted = true;
+    int m_fpsLimit = 60;
+    ScaleMode m_scaleMode = ScaleMode::Fill;
+};
+
+} // namespace wayloom

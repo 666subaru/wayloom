@@ -1,0 +1,1028 @@
+#include "ProtonBridgeBackend.h"
+#include "core/HostEnv.h"
+
+#include <QDateTime>
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QPainter>
+#include <QProcessEnvironment>
+#include <QRegularExpression>
+#include <QStandardPaths>
+#include <QTextStream>
+#include <QThread>
+
+#include <csignal>
+#include <sys/stat.h>
+#include <unistd.h>
+
+namespace wayloom {
+
+// --- ProtonGlCanvas ---
+
+ProtonGlCanvas::ProtonGlCanvas(QWidget *parent)
+    : QOpenGLWidget(parent) {
+    setUpdateBehavior(QOpenGLWidget::NoPartialUpdate);
+}
+
+ProtonGlCanvas::~ProtonGlCanvas() {
+    if (context()) {
+        makeCurrent();
+        if (m_texId != 0) {
+            glDeleteTextures(1, &m_texId);
+            m_texId = 0;
+        }
+        delete m_shader;
+        m_shader = nullptr;
+        doneCurrent();
+    }
+}
+
+void ProtonGlCanvas::submitFrame(const CapturedFrame &frame, bool clearOverlay) {
+    if (!frame.valid()) {
+        return;
+    }
+    {
+        QMutexLocker lock(&m_mutex);
+        m_latestFrame = frame;
+        m_frameDirty = true;
+        if (clearOverlay) {
+            m_overlayMsg.clear();
+        }
+    }
+    update();
+}
+
+void ProtonGlCanvas::setScaleMode(ScaleMode mode) {
+    m_scaleMode = mode;
+    update();
+}
+
+void ProtonGlCanvas::setFlipHorizontal(bool flip) {
+    m_flipHorizontal = flip;
+    update();
+}
+
+void ProtonGlCanvas::setOverlayMessage(const QString &msg) {
+    {
+        QMutexLocker lock(&m_mutex);
+        m_overlayMsg = msg;
+    }
+    update();
+}
+
+void ProtonGlCanvas::initializeGL() {
+    initializeOpenGLFunctions();
+    glGenTextures(1, &m_texId);
+    glBindTexture(GL_TEXTURE_2D, m_texId);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+
+    m_shader = new QOpenGLShaderProgram(this);
+    m_shader->addShaderFromSourceCode(QOpenGLShader::Vertex,
+        "attribute vec2 aPos;\n"
+        "attribute vec2 aTex;\n"
+        "varying vec2 vTex;\n"
+        "void main() {\n"
+        "    gl_Position = vec4(aPos, 0.0, 1.0);\n"
+        "    vTex = aTex;\n"
+        "}\n");
+    m_shader->addShaderFromSourceCode(QOpenGLShader::Fragment,
+        "uniform sampler2D uTex;\n"
+        "varying vec2 vTex;\n"
+        "void main() {\n"
+        "    vec4 c = texture2D(uTex, vTex);\n"
+        "    gl_FragColor = vec4(c.b, c.g, c.r, 1.0);\n"
+        "}\n");
+    m_shader->link();
+}
+
+void ProtonGlCanvas::paintGL() {
+    glClearColor(0.05f, 0.06f, 0.08f, 1.0f);
+    glClear(GL_COLOR_BUFFER_BIT);
+
+    QString overlay;
+    bool hasTexture = false;
+    int fw = 0, fh = 0;
+
+    {
+        QMutexLocker lock(&m_mutex);
+        overlay = m_overlayMsg;
+        if (m_latestFrame.valid()) {
+            fw = m_latestFrame.width;
+            fh = m_latestFrame.height;
+            if (m_frameDirty && m_texId != 0) {
+                glBindTexture(GL_TEXTURE_2D, m_texId);
+                glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+                if (m_texW != fw || m_texH != fh) {
+                    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, fw, fh, 0,
+                                 GL_RGBA, GL_UNSIGNED_BYTE, m_latestFrame.bgraData.constData());
+                    m_texW = fw;
+                    m_texH = fh;
+                } else {
+                    glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, fw, fh,
+                                    GL_RGBA, GL_UNSIGNED_BYTE, m_latestFrame.bgraData.constData());
+                }
+                m_frameDirty = false;
+            }
+            hasTexture = (m_texW > 0 && m_texH > 0);
+        }
+    }
+
+    if (hasTexture && m_shader && m_shader->isLinked()) {
+        const float wAspect = static_cast<float>(qMax(1, width())) / static_cast<float>(qMax(1, height()));
+        const float fAspect = static_cast<float>(fw) / static_cast<float>(qMax(1, fh));
+
+        float sx = 1.0f, sy = 1.0f;
+        if (m_scaleMode == ScaleMode::Fit) {
+            if (fAspect > wAspect) sy = wAspect / fAspect;
+            else sx = fAspect / wAspect;
+        } else if (m_scaleMode == ScaleMode::Fill) {
+            if (fAspect > wAspect) sx = fAspect / wAspect;
+            else sy = wAspect / fAspect;
+        }
+
+        const float u0 = m_flipHorizontal ? 1.0f : 0.0f;
+        const float u1 = m_flipHorizontal ? 0.0f : 1.0f;
+
+        const GLfloat verts[] = {
+            -sx, -sy, u0, 1.0f,
+             sx, -sy, u1, 1.0f,
+            -sx,  sy, u0, 0.0f,
+             sx,  sy, u1, 0.0f
+        };
+
+        m_shader->bind();
+        glActiveTexture(GL_TEXTURE0);
+        glBindTexture(GL_TEXTURE_2D, m_texId);
+        m_shader->setUniformValue("uTex", 0);
+
+        const int posLoc = m_shader->attributeLocation("aPos");
+        const int texLoc = m_shader->attributeLocation("aTex");
+        m_shader->enableAttributeArray(posLoc);
+        m_shader->enableAttributeArray(texLoc);
+        m_shader->setAttributeArray(posLoc, GL_FLOAT, verts, 2, 4 * sizeof(GLfloat));
+        m_shader->setAttributeArray(texLoc, GL_FLOAT, verts + 2, 2, 4 * sizeof(GLfloat));
+        glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+        m_shader->disableAttributeArray(posLoc);
+        m_shader->disableAttributeArray(texLoc);
+        m_shader->release();
+        return;
+    }
+
+    if (!overlay.isEmpty()) {
+        QPainter painter(this);
+        painter.setPen(QColor(180, 195, 210));
+        QFont f = painter.font();
+        f.setPointSize(13);
+        painter.setFont(f);
+        painter.drawText(rect().adjusted(60, 60, -60, -60), Qt::AlignCenter | Qt::TextWordWrap, overlay);
+    }
+}
+
+// --- ProtonBridgeBackend ---
+
+QString ProtonBridgeBackend::logFilePath() {
+    const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation)
+                             + QStringLiteral("/wayloom");
+    QDir().mkpath(cacheDir);
+    ::chmod(cacheDir.toUtf8().constData(), 0700);
+    return cacheDir + QStringLiteral("/proton-bridge.log");
+}
+
+QString ProtonBridgeBackend::appLogFilePath() {
+    const QString cacheDir = QStandardPaths::writableLocation(QStandardPaths::GenericCacheLocation)
+                             + QStringLiteral("/wayloom");
+    QDir().mkpath(cacheDir);
+    ::chmod(cacheDir.toUtf8().constData(), 0700);
+    return cacheDir + QStringLiteral("/wayloom.log");
+}
+
+QString ProtonBridgeBackend::isolatedCompatDataPath() {
+    const QString dataDir = QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
+                            + QStringLiteral("/wayloom/proton-compat");
+    QDir().mkpath(dataDir);
+    ::chmod(dataDir.toUtf8().constData(), 0700);
+    return dataDir;
+}
+
+void ProtonBridgeBackend::cleanupIsolatedPrefix(const EnvironmentStatus &env, const QString &preferredProton) {
+    const QString compatDir = isolatedCompatDataPath();
+    const QString pfxDir = compatDir + QStringLiteral("/pfx");
+
+    // 1) Ask wineserver for our isolated prefix to shut down cleanly first
+    QString wineserverBin;
+    for (const ProtonRuntime &rt : env.protonRuntimes) {
+        if (!preferredProton.isEmpty() &&
+            rt.protonScript != preferredProton && rt.dirPath != preferredProton && rt.name != preferredProton) {
+            continue;
+        }
+        const QString c1 = rt.dirPath + QStringLiteral("/files/bin/wineserver");
+        const QString c2 = rt.dirPath + QStringLiteral("/dist/bin/wineserver");
+        if (QFileInfo::exists(c1)) { wineserverBin = c1; break; }
+        if (QFileInfo::exists(c2)) { wineserverBin = c2; break; }
+    }
+    if (wineserverBin.isEmpty()) {
+        for (const ProtonRuntime &rt : env.protonRuntimes) {
+            const QString c1 = rt.dirPath + QStringLiteral("/files/bin/wineserver");
+            const QString c2 = rt.dirPath + QStringLiteral("/dist/bin/wineserver");
+            if (QFileInfo::exists(c1)) { wineserverBin = c1; break; }
+            if (QFileInfo::exists(c2)) { wineserverBin = c2; break; }
+        }
+    }
+    if (!wineserverBin.isEmpty()) {
+        QProcess wsProc;
+        QProcessEnvironment wsEnv = cleanHostEnvironment();
+        wsEnv.insert(QStringLiteral("WINEPREFIX"), pfxDir);
+        wsProc.setProcessEnvironment(wsEnv);
+        wsProc.start(wineserverBin, {QStringLiteral("-k")});
+        if (!wsProc.waitForFinished(1200)) {
+            wsProc.kill();
+            wsProc.waitForFinished(300);
+        }
+    }
+
+    // 2) Surgically terminate any lingering bwrap/proton/wineserver/wallpaper64 processes
+    //    that belong EXCLUSIVELY to Wayloom's isolated prefix (never touching Steam's own WE).
+    const pid_t selfPid = ::getpid();
+    const QByteArray compatMarker = QByteArray("STEAM_COMPAT_DATA_PATH=") + compatDir.toUtf8();
+    const QByteArray pfxMarker = QByteArray("WINEPREFIX=") + pfxDir.toUtf8();
+
+    auto findStalePids = [&]() {
+        QVector<pid_t> pids;
+        QDir procDir(QStringLiteral("/proc"));
+        const QStringList entries = procDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+        for (const QString &entry : entries) {
+            bool ok = false;
+            const pid_t pid = static_cast<pid_t>(entry.toLongLong(&ok));
+            if (!ok || pid <= 1 || pid == selfPid) {
+                continue;
+            }
+            QFile envFile(QStringLiteral("/proc/%1/environ").arg(pid));
+            if (!envFile.open(QIODevice::ReadOnly)) {
+                continue;
+            }
+            const QByteArray raw = envFile.readAll();
+            if (raw.contains(compatMarker) || raw.contains(pfxMarker)) {
+                pids.append(pid);
+            }
+        }
+        return pids;
+    };
+
+    const QVector<pid_t> stale = findStalePids();
+    if (!stale.isEmpty()) {
+        for (pid_t pid : stale) {
+            ::kill(pid, SIGTERM);
+        }
+        QThread::msleep(250);
+        const QVector<pid_t> survivors = findStalePids();
+        for (pid_t pid : survivors) {
+            ::kill(pid, SIGKILL);
+        }
+        if (!survivors.isEmpty()) {
+            QThread::msleep(120);
+        }
+    }
+}
+
+ProtonBridgeBackend::ProtonBridgeBackend(const EnvironmentStatus &env,
+                                         const QString &screenName,
+                                         const QString &preferredProton,
+                                         const QString &preferredGpuPciId,
+                                         bool useHeadlessGamescope,
+                                         QObject *parent)
+    : WallpaperBackend(parent)
+    , m_env(env)
+    , m_screenName(screenName)
+    , m_preferredProton(preferredProton)
+    , m_preferredGpuPciId(preferredGpuPciId)
+    , m_useHeadlessGamescope(useHeadlessGamescope)
+    , m_canvas(new ProtonGlCanvas())
+    , m_captureTimer(new QTimer(this))
+    , m_displayPollTimer(new QTimer(this))
+    , m_frameWatchdogTimer(new QTimer(this))
+    , m_propsFlushTimer(new QTimer(this)) {
+    qRegisterMetaType<wayloom::CapturedFrame>("wayloom::CapturedFrame");
+
+    m_windowTitle = QStringLiteral("Wayloom_") + m_screenName;
+    m_windowTitle.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9_-]")), QStringLiteral("_"));
+
+    const QString cacheDir = QFileInfo(logFilePath()).absolutePath();
+    m_displayHandshakeFile = cacheDir + QStringLiteral("/bridge_") + m_windowTitle + QStringLiteral(".display");
+    m_cmdQueueFile = cacheDir + QStringLiteral("/cmd_") + m_windowTitle + QStringLiteral(".bat");
+    m_propsTempFile = cacheDir + QStringLiteral("/props_") + m_windowTitle + QStringLiteral(".txt");
+
+    connect(m_captureTimer, &QTimer::timeout, this, &ProtonBridgeBackend::onCaptureTick);
+    connect(m_displayPollTimer, &QTimer::timeout, this, &ProtonBridgeBackend::onDetectDisplayTick);
+    m_frameWatchdogTimer->setSingleShot(true);
+    connect(m_frameWatchdogTimer, &QTimer::timeout, this, &ProtonBridgeBackend::onFrameWatchdog);
+    m_propsFlushTimer->setSingleShot(true);
+    m_propsFlushTimer->setInterval(140);
+    connect(m_propsFlushTimer, &QTimer::timeout, this, &ProtonBridgeBackend::flushPendingProperties);
+    connect(&m_pwCapturer, &PipeWireFrameCapturer::frameReady,
+            this, &ProtonBridgeBackend::onPipeWireFrame, Qt::QueuedConnection);
+    connect(&m_pwCapturer, &PipeWireFrameCapturer::errorOccurred, this, [this](const QString &err) {
+        appendLog(QStringLiteral("[Wayloom] PipeWire capture error: ") + err, false);
+    });
+    connect(&m_pwCapturer, &PipeWireFrameCapturer::logMessage, this, [this](const QString &msg) {
+        appendLog(QStringLiteral("[Wayloom] ") + msg, false);
+    });
+}
+
+ProtonBridgeBackend::~ProtonBridgeBackend() {
+    stop();
+}
+
+ProtonRuntime ProtonBridgeBackend::selectProtonRuntime() const {
+    if (!m_preferredProton.isEmpty()) {
+        for (const ProtonRuntime &rt : m_env.protonRuntimes) {
+            if (rt.protonScript == m_preferredProton || rt.dirPath == m_preferredProton || rt.name == m_preferredProton) {
+                return rt;
+            }
+        }
+    }
+    if (!m_env.protonRuntimes.isEmpty()) {
+        return m_env.protonRuntimes.first();
+    }
+    return {};
+}
+
+QSet<QString> ProtonBridgeBackend::listX11Displays() const {
+    QSet<QString> displays;
+    QDir xDir(QStringLiteral("/tmp/.X11-unix"));
+    const QStringList entries = xDir.entryList(QDir::System | QDir::Files | QDir::NoDotAndDotDot);
+    for (const QString &e : entries) {
+        if (e.startsWith(QLatin1Char('X'))) {
+            displays.insert(QStringLiteral(":") + e.mid(1));
+        }
+    }
+    return displays;
+}
+
+void ProtonBridgeBackend::attachPipeWireNode(quint32 nodeId) {
+    if (nodeId == 0 || m_pipewireNodeId != 0 || m_stopping) {
+        return;
+    }
+    m_pipewireNodeId = nodeId;
+    appendLog(QStringLiteral("[Wayloom] Attaching PipeWire capture to gamescope node ID %1\n").arg(nodeId), false);
+    if (m_pwCapturer.startNode(nodeId)) {
+        m_displayPollTimer->stop();
+        m_canvas->setOverlayMessage(
+            QStringLiteral("PipeWire akışı bağlandı (node %1) — Wallpaper Engine kareleri bekleniyor...").arg(nodeId));
+        Q_EMIT statusMessage(QStringLiteral("Proton Köprüsü PipeWire akışına bağlandı (node %1)").arg(nodeId));
+    }
+}
+
+quint32 ProtonBridgeBackend::queryGamescopePipeWireNode() const {
+    const QString pwDump = QStandardPaths::findExecutable(QStringLiteral("pw-dump"));
+    if (pwDump.isEmpty()) {
+        return 0;
+    }
+    QProcess proc;
+    proc.setProcessEnvironment(cleanHostEnvironment());
+    proc.start(pwDump, {});
+    if (!proc.waitForFinished(1500)) {
+        proc.kill();
+        return 0;
+    }
+    const QJsonDocument doc = QJsonDocument::fromJson(proc.readAllStandardOutput());
+    if (!doc.isArray()) {
+        return 0;
+    }
+    quint32 bestId = 0;
+    for (const QJsonValue &val : doc.array()) {
+        const QJsonObject obj = val.toObject();
+        if (obj.value(QStringLiteral("type")).toString() != QLatin1String("PipeWire:Interface:Node")) {
+            continue;
+        }
+        const QJsonObject props = obj.value(QStringLiteral("info")).toObject()
+                                      .value(QStringLiteral("props")).toObject();
+        const QString mediaClass = props.value(QStringLiteral("media.class")).toString();
+        const QString nodeName = props.value(QStringLiteral("node.name")).toString();
+        const QString appName = props.value(QStringLiteral("application.name")).toString();
+        const QString mediaName = props.value(QStringLiteral("media.name")).toString();
+
+        const bool isVideo = mediaClass.contains(QStringLiteral("Video"), Qt::CaseInsensitive);
+        const bool isGamescope = nodeName.contains(QStringLiteral("gamescope"), Qt::CaseInsensitive) ||
+                                 appName.contains(QStringLiteral("gamescope"), Qt::CaseInsensitive) ||
+                                 mediaName.contains(QStringLiteral("gamescope"), Qt::CaseInsensitive);
+        if (isVideo && isGamescope) {
+            const quint32 id = static_cast<quint32>(obj.value(QStringLiteral("id")).toInt(0));
+            if (id > bestId) {
+                bestId = id;
+            }
+        }
+    }
+    return bestId;
+}
+
+void ProtonBridgeBackend::appendLog(const QString &text, bool parseStream) {
+    QFile f(logFilePath());
+    if (f.open(QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)) {
+        QTextStream ts(&f);
+        ts << text;
+        if (!text.endsWith(QLatin1Char('\n'))) {
+            ts << '\n';
+        }
+    }
+
+    if (!parseStream) {
+        return;
+    }
+
+    static const QRegularExpression pwNodeRe(QStringLiteral(R"(node ID:\s*(\d+))"));
+    static const QRegularExpression xwDispRe(QStringLiteral(R"(Starting Xwayland on\s+(:\d+))"));
+
+    m_pendingLineBuf.append(text);
+    const QStringList lines = m_pendingLineBuf.split(QLatin1Char('\n'));
+    m_pendingLineBuf = lines.last();
+
+    for (int i = 0; i < lines.size() - 1; ++i) {
+        const QString trimmed = lines[i].trimmed();
+        if (trimmed.isEmpty()) continue;
+        m_recentLogLines.append(trimmed);
+        while (m_recentLogLines.size() > 50) {
+            m_recentLogLines.removeFirst();
+        }
+
+        if (m_activeDisplay.isEmpty()) {
+            const auto xm = xwDispRe.match(trimmed);
+            if (xm.hasMatch()) {
+                m_activeDisplay = xm.captured(1);
+            }
+        }
+
+        if (m_pipewireNodeId == 0 && m_useHeadlessGamescope) {
+            const auto pm = pwNodeRe.match(trimmed);
+            if (pm.hasMatch()) {
+                attachPipeWireNode(pm.captured(1).toUInt());
+            }
+        }
+    }
+}
+
+void ProtonBridgeBackend::onProcessOutput() {
+    if (!m_bridgeProcess) {
+        return;
+    }
+    const QString chunk = QString::fromUtf8(m_bridgeProcess->readAllStandardOutput());
+    if (!chunk.isEmpty()) {
+        appendLog(chunk);
+    }
+}
+
+bool ProtonBridgeBackend::start(const WallpaperItem &item, const QSize &targetSize) {
+    stop();
+    m_stopping = false;
+
+    const ProtonRuntime rt = selectProtonRuntime();
+    if (m_env.wallpaperEngineExe.isEmpty() || rt.protonScript.isEmpty()) {
+        const QString msg = QStringLiteral("Proton Köprüsü için Steam Wallpaper Engine ve bir Proton sürümü gerekli.");
+        m_canvas->setOverlayMessage(msg);
+        Q_EMIT errorOccurred(msg);
+        return false;
+    }
+
+    // Ensure no orphaned wineserver/pressure-vessel from a previous session blocks our isolated prefix
+    cleanupIsolatedPrefix(m_env, m_preferredProton);
+
+    const QString compatDir = isolatedCompatDataPath();
+    const QString weDir = QFileInfo(m_env.wallpaperEngineExe).absolutePath();
+    QFile::remove(m_displayHandshakeFile);
+    QFile::remove(m_cmdQueueFile);
+    QFile::remove(m_propsTempFile);
+
+    {
+        QFile f(logFilePath());
+        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+            QTextStream ts(&f);
+            ts << "=== Wayloom Proton Bridge Log (" << QDateTime::currentDateTime().toString(Qt::ISODate) << ") ===\n";
+            ts << "Wallpaper : " << item.title << "\n";
+            ts << "Proton    : " << rt.name << " (SLR=" << (rt.requiresSlr ? "yes" : "no") << ")\n";
+            ts << "GPU PCI   : " << (m_preferredGpuPciId.isEmpty() ? QStringLiteral("(default/auto)") : m_preferredGpuPciId) << "\n";
+            ts << "CompatDir : " << compatDir << " (isolated)\n";
+            ts << "umu-run   : " << (m_env.umuRunPath.isEmpty() ? "missing" : m_env.umuRunPath) << "\n";
+            ts << "Gamescope : " << (m_useHeadlessGamescope && !m_env.gamescopePath.isEmpty() ? "headless + PipeWire" : "disabled") << "\n\n";
+        }
+    }
+    m_recentLogLines.clear();
+    m_pendingLineBuf.clear();
+    m_pipewireNodeId = 0;
+    m_receivedFrames = 0;
+    m_visibleFrames = 0;
+
+    m_targetSize = targetSize.isValid() ? targetSize : QSize(1920, 1080);
+    const QString linuxTarget = !item.projectJsonPath.isEmpty() ? item.projectJsonPath : item.filePath;
+    m_currentTargetFile = ProtonFinder::toWinePath(linuxTarget);
+
+    m_canvas->setOverlayMessage(QStringLiteral("Proton Köprüsü başlatılıyor: \"%1\"\n(%2 • İlk açılışta 10-20 sn sürebilir)")
+                                    .arg(item.title, rt.name));
+
+    QProcessEnvironment procEnv = cleanHostEnvironment();
+    procEnv.insert(QStringLiteral("STEAM_COMPAT_CLIENT_INSTALL_PATH"), m_env.steamRoot);
+    procEnv.insert(QStringLiteral("STEAM_COMPAT_DATA_PATH"), compatDir);
+    procEnv.insert(QStringLiteral("STEAM_COMPAT_INSTALL_PATH"), weDir);
+    procEnv.insert(QStringLiteral("SteamAppId"), QStringLiteral("431960"));
+    procEnv.insert(QStringLiteral("SteamGameId"), QStringLiteral("431960"));
+    procEnv.insert(QStringLiteral("GAMEID"), QStringLiteral("umu-431960"));
+    procEnv.insert(QStringLiteral("PROTONPATH"), rt.dirPath);
+    procEnv.insert(QStringLiteral("WINEPREFIX"), compatDir + QStringLiteral("/pfx"));
+    procEnv.insert(QStringLiteral("WINEFSYNC"), QStringLiteral("1"));
+    procEnv.insert(QStringLiteral("PROTON_NO_XIM"), QStringLiteral("1"));
+    procEnv.insert(QStringLiteral("WE_DIR"), weDir);
+    procEnv.insert(QStringLiteral("WE_EXE"), m_env.wallpaperEngineExe);
+    procEnv.insert(QStringLiteral("WE_TARGET"), m_currentTargetFile);
+    procEnv.insert(QStringLiteral("WE_TITLE"), m_windowTitle);
+    procEnv.insert(QStringLiteral("WE_W"), QString::number(m_targetSize.width()));
+    procEnv.insert(QStringLiteral("WE_H"), QString::number(m_targetSize.height()));
+    procEnv.insert(QStringLiteral("WAYLOOM_DISPLAY_FILE"), m_displayHandshakeFile);
+
+    m_bridgeProcess = new QProcess(this);
+    m_bridgeProcess->setWorkingDirectory(weDir);
+    m_bridgeProcess->setProcessEnvironment(procEnv);
+    m_bridgeProcess->setProcessChannelMode(QProcess::MergedChannels);
+    m_bridgeProcess->setChildProcessModifier([]() {
+        ::setpgid(0, 0);
+    });
+    connect(m_bridgeProcess, &QProcess::readyReadStandardOutput, this, &ProtonBridgeBackend::onProcessOutput);
+    connect(m_bridgeProcess, &QProcess::finished, this, [this](int exitCode, QProcess::ExitStatus) {
+        onProcessOutput();
+        appendLog(QStringLiteral("[Wayloom] Bridge process exited with code %1").arg(exitCode), false);
+        if (!m_stopping) {
+            m_displayPollTimer->stop();
+            m_frameWatchdogTimer->stop();
+            const QString tail = m_recentLogLines.isEmpty()
+                ? QStringLiteral("Detaylar için Ayarlar -> Loglar sekmesine bakın.")
+                : m_recentLogLines.mid(qMax(0, m_recentLogLines.size() - 4)).join(QLatin1Char('\n'));
+            const QString err = QStringLiteral("Proton Köprüsü kapandı (kod %1):\n%2").arg(exitCode).arg(tail);
+            m_canvas->setOverlayMessage(err);
+            Q_EMIT errorOccurred(QStringLiteral("Proton Köprüsü kapandı (kod %1)").arg(exitCode));
+        }
+    });
+
+    // Write a single-container Windows .bat with an in-container IPC command loop.
+    // Validate paths against batch metacharacters/newlines to prevent .bat injection.
+    auto isSafeBatPath = [](const QString &p) -> bool {
+        static const QRegularExpression unsafeRe(QStringLiteral(R"([\r\n"%&|<>^])"));
+        return !p.isEmpty() && !unsafeRe.match(p).hasMatch();
+    };
+    const QString cacheDir = QFileInfo(logFilePath()).absolutePath();
+    const QString batLinuxPath = cacheDir + QStringLiteral("/launch_") + m_windowTitle + QStringLiteral(".bat");
+    const QString batWinPath = ProtonFinder::toWinePath(batLinuxPath);
+    const QString weExeWin = ProtonFinder::toWinePath(m_env.wallpaperEngineExe);
+    const QString cmdWinPath = ProtonFinder::toWinePath(m_cmdQueueFile);
+    if (!isSafeBatPath(weExeWin) || !isSafeBatPath(m_currentTargetFile) || !isSafeBatPath(cmdWinPath)) {
+        const QString err = QStringLiteral("Güvenlik uyarısı: Duvar kağıdı veya yol geçersiz karakterler içeriyor.");
+        m_canvas->setOverlayMessage(err);
+        Q_EMIT errorOccurred(err);
+        return false;
+    }
+    {
+        QFile bat(batLinuxPath);
+        if (bat.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+            bat.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+            QTextStream ts(&bat);
+            ts << "@echo off\r\n";
+            ts << "setlocal EnableDelayedExpansion\r\n";
+            ts << "start \"\" \"" << weExeWin << "\" -nobrowse\r\n";
+            ts << "ping -n 4 127.0.0.1 >nul\r\n";
+            ts << "\"" << weExeWin << "\" -control openWallpaper -file \"" << m_currentTargetFile
+               << "\" -playInWindow \"" << m_windowTitle << "\" -width " << m_targetSize.width()
+               << " -height " << m_targetSize.height() << "\r\n";
+            ts << "ping -n 3 127.0.0.1 >nul\r\n";
+            ts << "\"" << weExeWin << "\" -control " << (m_muted ? "mute" : "unmute") << "\r\n";
+            ts << ":loop\r\n";
+            ts << "if exist \"" << cmdWinPath << "\" (\r\n";
+            ts << "    call \"" << cmdWinPath << "\"\r\n";
+            ts << "    del /f /q \"" << cmdWinPath << "\" >nul 2>&1\r\n";
+            ts << ")\r\n";
+            ts << "ping -n 2 127.0.0.1 >nul\r\n";
+            ts << "goto loop\r\n";
+        }
+    }
+
+    // Pass all paths strictly via environment variables (zero string interpolation into /bin/sh -c)
+    procEnv.insert(QStringLiteral("WAYLOOM_BAT"), batLinuxPath);
+    procEnv.insert(QStringLiteral("WAYLOOM_BAT_WIN"), batWinPath);
+    procEnv.insert(QStringLiteral("WAYLOOM_UMU"), m_env.umuRunPath);
+    procEnv.insert(QStringLiteral("WAYLOOM_SNIPER"), m_env.sniperEntryPoint);
+    procEnv.insert(QStringLiteral("WAYLOOM_PROTON"), rt.protonScript);
+    procEnv.insert(QStringLiteral("WAYLOOM_REQ_SLR"), rt.requiresSlr ? QStringLiteral("1") : QStringLiteral("0"));
+    m_bridgeProcess->setProcessEnvironment(procEnv);
+
+    const QString shellScript = QStringLiteral(
+        "cd \"$WE_DIR\" || exit 1\n"
+        "printf '%s\\n' \"$DISPLAY\" > \"$WAYLOOM_DISPLAY_FILE\"\n"
+        "echo \"[Wayloom] Single-container launch on DISPLAY=$DISPLAY\"\n"
+        "if [ -n \"$WAYLOOM_UMU\" ]; then\n"
+        "  exec \"$WAYLOOM_UMU\" cmd.exe /c \"$WAYLOOM_BAT_WIN\"\n"
+        "elif [ \"$WAYLOOM_REQ_SLR\" = \"1\" ] && [ -n \"$WAYLOOM_SNIPER\" ]; then\n"
+        "  exec \"$WAYLOOM_SNIPER\" --verb=waitforexitandrun -- \"$WAYLOOM_PROTON\" waitforexitandrun cmd.exe /c \"$WAYLOOM_BAT_WIN\"\n"
+        "else\n"
+        "  exec \"$WAYLOOM_PROTON\" run cmd.exe /c \"$WAYLOOM_BAT_WIN\"\n"
+        "fi\n"
+    );
+
+    const bool canUseGamescope = m_useHeadlessGamescope && !m_env.gamescopePath.isEmpty();
+
+    if (canUseGamescope) {
+        m_displaysBeforeLaunch = listX11Displays();
+        QStringList gsArgs;
+        gsArgs << QStringLiteral("--backend") << QStringLiteral("headless")
+               << QStringLiteral("-W") << QString::number(m_targetSize.width())
+               << QStringLiteral("-H") << QString::number(m_targetSize.height())
+               << QStringLiteral("-w") << QString::number(m_targetSize.width())
+               << QStringLiteral("-h") << QString::number(m_targetSize.height())
+               << QStringLiteral("-r") << QString::number(m_fpsLimit)
+               << QStringLiteral("--force-windows-fullscreen")
+               << QStringLiteral("--keep-alive");
+        if (!m_preferredGpuPciId.isEmpty()) {
+            gsArgs << QStringLiteral("--prefer-vk-device") << m_preferredGpuPciId;
+        }
+        gsArgs << QStringLiteral("--")
+               << QStringLiteral("/bin/sh") << QStringLiteral("-c") << shellScript;
+
+        const QString stdbufPath = QStandardPaths::findExecutable(QStringLiteral("stdbuf"));
+        if (!stdbufPath.isEmpty()) {
+            QStringList wrappedArgs;
+            wrappedArgs << QStringLiteral("-oL") << QStringLiteral("-eL") << m_env.gamescopePath << gsArgs;
+            m_bridgeProcess->start(stdbufPath, wrappedArgs);
+        } else {
+            m_bridgeProcess->start(m_env.gamescopePath, gsArgs);
+        }
+        Q_EMIT statusMessage(QStringLiteral("Headless gamescope + PipeWire + Proton (%1) başlatılıyor...").arg(rt.name));
+    } else {
+        m_activeDisplay = qEnvironmentVariable("DISPLAY", QStringLiteral(":0"));
+        m_bridgeProcess->start(QStringLiteral("/bin/sh"), {QStringLiteral("-c"), shellScript});
+        Q_EMIT statusMessage(QStringLiteral("Proton Köprüsü (%1) başlatılıyor...").arg(m_activeDisplay));
+    }
+
+    if (!m_bridgeProcess->waitForStarted(5000)) {
+        const QString err = QStringLiteral("Proton Köprüsü başlatılamadı: ") + m_bridgeProcess->errorString();
+        m_canvas->setOverlayMessage(err);
+        Q_EMIT errorOccurred(err);
+        return false;
+    }
+
+    m_pollAttempts = 0;
+    m_displayPollTimer->start(500);
+    m_frameWatchdogTimer->start(45000);
+
+    // Queue initial volume & playback speed (and any pre-set properties) once started
+    m_flatProps = QJsonObject();
+    m_flatProps.insert(QStringLiteral("volume"), m_volume);
+    m_flatProps.insert(QStringLiteral("rate"), qRound(m_playbackSpeed * 100.0));
+    schedulePropertiesFlush();
+    return true;
+}
+
+CapturedFrame ProtonBridgeBackend::latestFrameSnapshot() const {
+    QMutexLocker lock(&m_snapshotMutex);
+    return m_lastSnapshot;
+}
+
+void ProtonBridgeBackend::onFrameWatchdog() {
+    if (m_stopping || m_visibleFrames > 0) {
+        return;
+    }
+    const QString diag = QStringLiteral(
+        "Wallpaper Engine sahnesi 45 sn içinde görünür kare göndermedi (toplam kare: %1).\n"
+        "Ayarlar > Performans & GPU bölümünden farklı GPU veya Proton sürümü deneyebilirsiniz.\n"
+        "Detay: %2")
+        .arg(m_receivedFrames)
+        .arg(logFilePath());
+    appendLog(QStringLiteral("[Wayloom] Watchdog: No visible frames after 45s (received=%1)").arg(m_receivedFrames), false);
+    m_canvas->setOverlayMessage(diag);
+    Q_EMIT statusMessage(QStringLiteral("Proton Köprüsü uyarısı: Görüntü alınamadı — Ayarlar > Loglar sekmesine bakın."));
+}
+
+void ProtonBridgeBackend::handleCapturedFrame(const CapturedFrame &frame) {
+    if (m_paused || !frame.valid()) {
+        return;
+    }
+
+    const uint8_t *px = reinterpret_cast<const uint8_t *>(frame.bgraData.constData());
+    const int totalPixels = frame.width * frame.height;
+    int sampled = 0;
+    int nonBlack = 0;
+    const int step = qMax(1, totalPixels / 2000);
+    for (int i = 0; i < totalPixels; i += step) {
+        ++sampled;
+        const int o = i * 4;
+        if (px[o] > 8 || px[o + 1] > 8 || px[o + 2] > 8) {
+            ++nonBlack;
+        }
+    }
+    const double pct = sampled > 0 ? (100.0 * nonBlack / sampled) : 0.0;
+
+    ++m_receivedFrames;
+    if (m_receivedFrames == 1) {
+        appendLog(QStringLiteral("[Wayloom] First frame captured: %1x%2 (non-black=%3%)")
+                      .arg(frame.width).arg(frame.height).arg(pct, 0, 'f', 1), false);
+    }
+
+    const bool isVisible = pct > 0.5;
+    if (isVisible) {
+        ++m_visibleFrames;
+        if (m_visibleFrames == 1) {
+            m_frameWatchdogTimer->stop();
+            appendLog(QStringLiteral("[Wayloom] First visible Wallpaper Engine frame rendered! (%1x%2, non-black=%3%)")
+                          .arg(frame.width).arg(frame.height).arg(pct, 0, 'f', 1), false);
+            Q_EMIT statusMessage(QStringLiteral("Proton Köprüsü aktif (%1x%2)").arg(frame.width).arg(frame.height));
+        }
+    }
+
+    // Keep loading overlay visible while gamescope is only pushing black placeholder frames
+    const bool clearOverlay = (m_visibleFrames > 0) || (m_receivedFrames >= 45);
+    m_canvas->submitFrame(frame, clearOverlay);
+    {
+        QMutexLocker lock(&m_snapshotMutex);
+        m_lastSnapshot = frame;
+    }
+
+    Q_EMIT frameCaptured(frame.width, frame.height, pct);
+}
+
+void ProtonBridgeBackend::onPipeWireFrame(const CapturedFrame &frame) {
+    handleCapturedFrame(frame);
+}
+
+void ProtonBridgeBackend::onDetectDisplayTick() {
+    if (m_pwCapturer.isRunning()) {
+        m_displayPollTimer->stop();
+        return;
+    }
+
+    ++m_pollAttempts;
+    const bool usingGamescope = m_useHeadlessGamescope && !m_env.gamescopePath.isEmpty();
+
+    if (usingGamescope && m_pipewireNodeId == 0) {
+        const quint32 pwId = queryGamescopePipeWireNode();
+        if (pwId > 0) {
+            attachPipeWireNode(pwId);
+            return;
+        }
+    }
+
+    if (usingGamescope && m_activeDisplay.isEmpty()) {
+        QFile f(m_displayHandshakeFile);
+        if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            const QString d = QString::fromUtf8(f.readAll()).trimmed();
+            if (d.startsWith(QLatin1Char(':'))) {
+                m_activeDisplay = d;
+            }
+        }
+        if (m_activeDisplay.isEmpty()) {
+            const QSet<QString> current = listX11Displays();
+            for (const QString &d : current) {
+                if (!m_displaysBeforeLaunch.contains(d)) {
+                    m_activeDisplay = d;
+                    break;
+                }
+            }
+        }
+    }
+
+    if (!m_activeDisplay.isEmpty()) {
+        if (!m_x11Capturer.isConnected()) {
+            m_x11Capturer.connectToDisplay(m_activeDisplay);
+        }
+        if (m_x11Capturer.isConnected()) {
+            if (m_x11Capturer.acquireTargetWindow(m_windowTitle, usingGamescope)) {
+                m_displayPollTimer->stop();
+                const int intervalMs = qMax(8, 1000 / qBound(10, m_fpsLimit, 120));
+                m_captureTimer->start(intervalMs);
+                Q_EMIT statusMessage(QStringLiteral("Proton Köprüsü X11 yakalama aktif (%1 • %2 FPS)")
+                                         .arg(m_activeDisplay)
+                                         .arg(m_fpsLimit));
+                return;
+            }
+        }
+    }
+
+    if (m_pollAttempts > 120) {
+        m_displayPollTimer->stop();
+        const QString tail = m_recentLogLines.isEmpty()
+            ? QStringLiteral("Log boş.")
+            : m_recentLogLines.mid(qMax(0, m_recentLogLines.size() - 5)).join(QLatin1Char('\n'));
+        const QString err = QStringLiteral("Wallpaper Engine penceresi zaman aşımına uğradı.\n\nSon Log:\n%1").arg(tail);
+        m_canvas->setOverlayMessage(err);
+        Q_EMIT errorOccurred(QStringLiteral("Proton Köprüsü zaman aşımı — Ayarlar > Loglar sekmesini kontrol edin."));
+    }
+}
+
+void ProtonBridgeBackend::onCaptureTick() {
+    if (m_paused || m_pwCapturer.isRunning()) {
+        return;
+    }
+    if (!m_x11Capturer.hasTargetWindow()) {
+        const bool usingGamescope = m_useHeadlessGamescope && !m_env.gamescopePath.isEmpty();
+        m_x11Capturer.acquireTargetWindow(m_windowTitle, usingGamescope);
+        return;
+    }
+    if (m_x11Capturer.captureFrame(m_frameBuffer)) {
+        handleCapturedFrame(m_frameBuffer);
+    }
+}
+
+void ProtonBridgeBackend::queueBatLines(const QStringList &lines) {
+    if (lines.isEmpty() || !m_bridgeProcess || m_stopping) {
+        return;
+    }
+    QString existing;
+    if (QFile::exists(m_cmdQueueFile)) {
+        QFile prev(m_cmdQueueFile);
+        if (prev.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            existing = QString::fromUtf8(prev.readAll());
+        }
+    }
+    const QString tmpPath = m_cmdQueueFile + QStringLiteral(".tmp");
+    QFile f(tmpPath);
+    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+        QTextStream ts(&f);
+        if (!existing.isEmpty()) {
+            ts << existing;
+            if (!existing.endsWith(QLatin1Char('\n'))) {
+                ts << "\r\n";
+            }
+        }
+        for (const QString &line : lines) {
+            ts << line << "\r\n";
+        }
+        f.close();
+        QFile::remove(m_cmdQueueFile);
+        QFile::rename(tmpPath, m_cmdQueueFile);
+    }
+}
+
+void ProtonBridgeBackend::sendControlCommand(const QStringList &weArgs) {
+    if (m_env.wallpaperEngineExe.isEmpty() || !m_bridgeProcess || m_stopping) {
+        return;
+    }
+    const QString weExeWin = ProtonFinder::toWinePath(m_env.wallpaperEngineExe);
+    QString cmdLine = QStringLiteral("\"%1\"").arg(weExeWin);
+    for (QString arg : weArgs) {
+        arg.replace(QLatin1Char('%'), QStringLiteral("%%"));
+        if (arg.contains(QLatin1Char(' ')) || arg.contains(QLatin1Char('"'))) {
+            arg.replace(QLatin1Char('"'), QStringLiteral("\\\""));
+            cmdLine += QStringLiteral(" \"%1\"").arg(arg);
+        } else {
+            cmdLine += QLatin1Char(' ') + arg;
+        }
+    }
+    appendLog(QStringLiteral("[Wayloom] Queued in-container control command: %1").arg(weArgs.join(QLatin1Char(' '))), false);
+    queueBatLines({cmdLine});
+}
+
+void ProtonBridgeBackend::stop() {
+    m_stopping = true;
+    m_captureTimer->stop();
+    m_displayPollTimer->stop();
+    m_frameWatchdogTimer->stop();
+    m_propsFlushTimer->stop();
+    m_pwCapturer.stop();
+    m_x11Capturer.disconnect();
+    QFile::remove(m_displayHandshakeFile);
+    QFile::remove(m_cmdQueueFile);
+    QFile::remove(m_propsTempFile);
+
+    const bool hadBridge = (m_bridgeProcess != nullptr);
+    if (m_bridgeProcess) {
+        const qint64 pid = m_bridgeProcess->processId();
+        if (m_bridgeProcess->state() != QProcess::NotRunning) {
+            if (pid > 0) {
+                ::kill(-static_cast<pid_t>(pid), SIGTERM);
+            }
+            m_bridgeProcess->terminate();
+            if (!m_bridgeProcess->waitForFinished(1800)) {
+                if (pid > 0) {
+                    ::kill(-static_cast<pid_t>(pid), SIGKILL);
+                }
+                m_bridgeProcess->kill();
+                m_bridgeProcess->waitForFinished(800);
+            }
+        }
+        m_bridgeProcess->deleteLater();
+        m_bridgeProcess = nullptr;
+    }
+    if (hadBridge) {
+        cleanupIsolatedPrefix(m_env, m_preferredProton);
+    }
+    m_activeDisplay.clear();
+    m_pipewireNodeId = 0;
+}
+
+void ProtonBridgeBackend::setPaused(bool paused) {
+    m_paused = paused;
+}
+
+void ProtonBridgeBackend::setVolume(int volume) {
+    m_volume = qBound(0, volume, 100);
+    m_flatProps.insert(QStringLiteral("volume"), m_volume);
+    schedulePropertiesFlush();
+}
+
+void ProtonBridgeBackend::setMuted(bool muted) {
+    m_muted = muted;
+    if (m_bridgeProcess && !m_stopping) {
+        sendControlCommand({QStringLiteral("-control"),
+                            muted ? QStringLiteral("mute") : QStringLiteral("unmute")});
+    }
+}
+
+void ProtonBridgeBackend::setScaleMode(ScaleMode mode) {
+    if (m_canvas) {
+        m_canvas->setScaleMode(mode);
+    }
+}
+
+void ProtonBridgeBackend::setFpsLimit(int fps) {
+    m_fpsLimit = qBound(10, fps, 120);
+    if (m_captureTimer->isActive()) {
+        m_captureTimer->setInterval(qMax(8, 1000 / m_fpsLimit));
+    }
+}
+
+void ProtonBridgeBackend::setPlaybackSpeed(double speed) {
+    m_playbackSpeed = qBound(0.1, speed, 5.0);
+    m_flatProps.insert(QStringLiteral("rate"), qRound(m_playbackSpeed * 100.0));
+    schedulePropertiesFlush();
+}
+
+void ProtonBridgeBackend::setFlipHorizontal(bool flip) {
+    if (m_canvas) {
+        m_canvas->setFlipHorizontal(flip);
+    }
+}
+
+QJsonObject ProtonBridgeBackend::flattenPropertiesForCli(const QJsonObject &props) {
+    QJsonObject flat;
+    for (auto it = props.begin(); it != props.end(); ++it) {
+        if (it.value().isObject()) {
+            const QJsonObject obj = it.value().toObject();
+            if (obj.contains(QStringLiteral("value"))) {
+                flat.insert(it.key(), obj.value(QStringLiteral("value")));
+                continue;
+            }
+        }
+        flat.insert(it.key(), it.value());
+    }
+    return flat;
+}
+
+void ProtonBridgeBackend::schedulePropertiesFlush() {
+    if (!m_bridgeProcess || m_stopping || m_flatProps.isEmpty()) {
+        return;
+    }
+    m_propsFlushTimer->start();
+}
+
+void ProtonBridgeBackend::flushPendingProperties() {
+    if (!m_bridgeProcess || m_stopping || m_flatProps.isEmpty()) {
+        return;
+    }
+    // Official Wallpaper Engine CLI requires FLAT JSON wrapped in RAW~(...)~END
+    // and -location "<windowTitle>" when targeting a -playInWindow instance.
+    // Sanitize against RAW~ boundary breakout or newlines before writing props file.
+    QString compactJson = QString::fromUtf8(QJsonDocument(m_flatProps).toJson(QJsonDocument::Compact));
+    compactJson.remove(QLatin1Char('\r')).remove(QLatin1Char('\n'));
+    compactJson.replace(QStringLiteral(")~END"), QStringLiteral(")\\u007eEND"));
+    const QString rawPayload = QStringLiteral("RAW~(%1)~END").arg(compactJson);
+    {
+        QFile pf(m_propsTempFile);
+        if (!pf.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+            return;
+        }
+        pf.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
+        pf.write(rawPayload.toUtf8());
+        pf.write("\r\n");
+    }
+
+    const QString weExeWin = ProtonFinder::toWinePath(m_env.wallpaperEngineExe);
+    const QString propsWinPath = ProtonFinder::toWinePath(m_propsTempFile);
+    appendLog(QStringLiteral("[Wayloom] Queued applyProperties (%1): %2").arg(m_windowTitle, rawPayload), false);
+    queueBatLines({
+        QStringLiteral("for /f \"usebackq delims=\" %%A in (\"%1\") do echo [Wayloom-BAT] Applying: %%A").arg(propsWinPath),
+        QStringLiteral("for /f \"usebackq delims=\" %%A in (\"%1\") do \"%2\" -control applyProperties -location \"%3\" -properties %%A").arg(propsWinPath, weExeWin, m_windowTitle),
+        QStringLiteral("for /f \"usebackq delims=\" %%A in (\"%1\") do \"%2\" -control applyProperties -properties %%A").arg(propsWinPath, weExeWin),
+    });
+}
+
+void ProtonBridgeBackend::applyCustomProperties(const QJsonObject &props) {
+    if (props.isEmpty()) {
+        return;
+    }
+    const QJsonObject flat = flattenPropertiesForCli(props);
+    for (auto it = flat.begin(); it != flat.end(); ++it) {
+        m_flatProps.insert(it.key(), it.value());
+    }
+    schedulePropertiesFlush();
+}
+
+} // namespace wayloom

@@ -1,0 +1,6 @@
+<RCC>
+    <qresource prefix="/icons">
+        <file alias="check.png">check.png</file>
+        <file alias="wayloom.png">wayloom-icon.png</file>
+    </qresource>
+</RCC>

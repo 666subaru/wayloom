@@ -1,0 +1,74 @@
+#pragma once
+
+#include "WallpaperItem.h"
+
+#include <QJsonObject>
+#include <QMap>
+#include <QSet>
+#include <QString>
+#include <QStringList>
+
+namespace wayloom {
+
+struct ScreenWallpaperConfig {
+    QString wallpaperDir;
+    QString filePath;
+    BackendMode backendMode = BackendMode::Auto;
+    ScaleMode scaleMode = ScaleMode::Fill;
+    int volume = 50;
+    bool muted = false;
+    int fpsLimit = 60;
+    double playbackSpeed = 1.0;
+    bool flipHorizontal = false;
+};
+
+struct FilterPreferences {
+    bool showEveryone = true;
+    bool showQuestionable = true;
+    bool showMature = false;
+    bool showScene = true;
+    bool showVideo = true;
+    bool showWeb = true;
+    bool showApplication = true;
+    bool showWorkshop = true;
+    bool showDefault = true;
+    bool showLocal = true;
+    QString sortBy = QStringLiteral("title");
+    bool sortAscending = true;
+};
+
+struct PlaylistConfig {
+    QStringList items; // wallpaper dirPath or filePath
+    int intervalMinutes = 15;
+    bool shuffle = false;
+    bool active = false;
+    QMap<QString, QStringList> savedPlaylists;
+};
+
+struct AppConfig {
+    QMap<QString, ScreenWallpaperConfig> screens;
+    QStringList customDirs;
+    QSet<QString> favorites;
+    QMap<QString, QJsonObject> wallpaperProperties; // itemKey -> user property overrides
+    QString language = QStringLiteral("auto");
+    QString qualityPreset = QStringLiteral("auto"); // auto, low, medium, high, ultra
+    QString preferredGpuPciId;                      // empty = Auto
+    QString onBatteryAction = QStringLiteral("fps30"); // keep, pause, fps30
+    QString onFullscreenAction = QStringLiteral("pause"); // keep, pause
+    QString preferredProton;
+    bool useHeadlessGamescope = true;
+    bool minimizeToTray = true;
+    bool autostart = false;
+    FilterPreferences filters;
+    PlaylistConfig playlist;
+};
+
+class ConfigManager {
+public:
+    static QString configFilePath();
+    static AppConfig load();
+    static bool save(const AppConfig &config);
+    static void syncAutostartDesktopFile(bool enabled);
+};
+
+} // namespace wayloom

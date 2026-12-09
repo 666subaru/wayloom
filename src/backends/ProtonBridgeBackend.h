@@ -1,0 +1,146 @@
+#pragma once
+
+#include "PipeWireFrameCapturer.h"
+#include "WallpaperBackend.h"
+#include "X11FrameCapturer.h"
+#include "core/ProtonFinder.h"
+
+#include <QMutex>
+#include <QOpenGLFunctions>
+#include <QOpenGLShaderProgram>
+#include <QOpenGLWidget>
+#include <QProcess>
+#include <QSet>
+#include <QStringList>
+#include <QTimer>
+
+namespace wayloom {
+
+class ProtonGlCanvas : public QOpenGLWidget, protected QOpenGLFunctions {
+    Q_OBJECT
+
+public:
+    explicit ProtonGlCanvas(QWidget *parent = nullptr);
+    ~ProtonGlCanvas() override;
+
+    void submitFrame(const CapturedFrame &frame, bool clearOverlay = true);
+    void setScaleMode(ScaleMode mode);
+    void setFlipHorizontal(bool flip);
+    void setOverlayMessage(const QString &msg);
+
+protected:
+    void initializeGL() override;
+    void paintGL() override;
+
+private:
+    QMutex m_mutex;
+    CapturedFrame m_latestFrame;
+    bool m_frameDirty = false;
+    GLuint m_texId = 0;
+    int m_texW = 0;
+    int m_texH = 0;
+    QOpenGLShaderProgram *m_shader = nullptr;
+    ScaleMode m_scaleMode = ScaleMode::Fill;
+    bool m_flipHorizontal = false;
+    QString m_overlayMsg;
+};
+
+class ProtonBridgeBackend : public WallpaperBackend {
+    Q_OBJECT
+
+public:
+    ProtonBridgeBackend(const EnvironmentStatus &env,
+                        const QString &screenName,
+                        const QString &preferredProton,
+                        const QString &preferredGpuPciId,
+                        bool useHeadlessGamescope,
+                        QObject *parent = nullptr);
+    ~ProtonBridgeBackend() override;
+
+    QString backendName() const override { return QStringLiteral("Proton Bridge (GPU PipeWire)"); }
+    QWidget *widget() override { return m_canvas; }
+
+    bool start(const WallpaperItem &item, const QSize &targetSize) override;
+    void stop() override;
+    void setPaused(bool paused) override;
+    void setVolume(int volume) override;
+    void setMuted(bool muted) override;
+    void setScaleMode(ScaleMode mode) override;
+    void setFpsLimit(int fps) override;
+    void setPlaybackSpeed(double speed) override;
+    void setFlipHorizontal(bool flip) override;
+    void applyCustomProperties(const QJsonObject &props) override;
+
+    CapturedFrame latestFrameSnapshot() const;
+
+    static QString logFilePath();
+    static QString appLogFilePath();
+    static QString isolatedCompatDataPath();
+    static void cleanupIsolatedPrefix(const EnvironmentStatus &env, const QString &preferredProton = {});
+
+Q_SIGNALS:
+    void frameCaptured(int width, int height, double nonBlackPercent);
+
+private Q_SLOTS:
+    void onCaptureTick();
+    void onDetectDisplayTick();
+    void onProcessOutput();
+    void onPipeWireFrame(const wayloom::CapturedFrame &frame);
+    void onFrameWatchdog();
+    void flushPendingProperties();
+
+private:
+    ProtonRuntime selectProtonRuntime() const;
+    QSet<QString> listX11Displays() const;
+    quint32 queryGamescopePipeWireNode() const;
+    void attachPipeWireNode(quint32 nodeId);
+    void appendLog(const QString &text, bool parseStream = true);
+    void handleCapturedFrame(const CapturedFrame &frame);
+    void sendControlCommand(const QStringList &weArgs);
+    void queueBatLines(const QStringList &lines);
+    void schedulePropertiesFlush();
+    static QJsonObject flattenPropertiesForCli(const QJsonObject &props);
+
+    EnvironmentStatus m_env;
+    QString m_screenName;
+    QString m_preferredProton;
+    QString m_preferredGpuPciId;
+    bool m_useHeadlessGamescope = true;
+
+    ProtonGlCanvas *m_canvas = nullptr;
+    X11FrameCapturer m_x11Capturer;
+    PipeWireFrameCapturer m_pwCapturer;
+    CapturedFrame m_frameBuffer;
+    mutable QMutex m_snapshotMutex;
+    CapturedFrame m_lastSnapshot;
+
+    QProcess *m_bridgeProcess = nullptr;
+    QTimer *m_captureTimer = nullptr;
+    QTimer *m_displayPollTimer = nullptr;
+    QTimer *m_frameWatchdogTimer = nullptr;
+    QTimer *m_propsFlushTimer = nullptr;
+
+    QSet<QString> m_displaysBeforeLaunch;
+    QString m_displayHandshakeFile;
+    QString m_cmdQueueFile;
+    QString m_propsTempFile;
+    QString m_activeDisplay;
+    quint32 m_pipewireNodeId = 0;
+    QString m_windowTitle;
+    QString m_currentTargetFile;
+    QString m_pendingLineBuf;
+    QStringList m_recentLogLines;
+    QJsonObject m_flatProps;
+    QSize m_targetSize{1920, 1080};
+    int m_fpsLimit = 60;
+    int m_volume = 50;
+    double m_playbackSpeed = 1.0;
+    bool m_muted = false;
+    bool m_paused = false;
+    bool m_stopping = false;
+    int m_pollAttempts = 0;
+    int m_receivedFrames = 0;
+    int m_visibleFrames = 0;
+};
+
+} // namespace wayloom

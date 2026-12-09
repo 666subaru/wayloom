@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Wayloom
+GenericName=Wayland Live Wallpaper Player
+Comment=Open-source GPU-accelerated Hybrid Wayland Wallpaper Player for Linux
+Exec=wayloom
+Icon=wayloom
+Terminal=false
+Categories=Utility;Qt;
+Keywords=wallpaper;wayland;live wallpaper;wallpaper engine;proton;mpv;
+StartupWMClass=Wayloom
