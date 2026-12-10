@@ -39,6 +39,7 @@ void ConfigManager::syncAutostartDesktopFile(bool enabled) {
         safeExec.replace(QLatin1Char('"'), QStringLiteral("\\\""));
         safeExec.replace(QLatin1Char('$'), QStringLiteral("\\$"));
         safeExec.replace(QLatin1Char('`'), QStringLiteral("\\`"));
+        safeExec.replace(QLatin1Char('%'), QStringLiteral("%%"));
         QTextStream ts(&f);
         ts << "[Desktop Entry]\n"
            << "Type=Application\n"

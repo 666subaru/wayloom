@@ -160,12 +160,21 @@ void WorkshopApiClient::fetchBrowsePage(const WorkshopQuery &query) {
         const QJsonArray results = browseData.value(QStringLiteral("results")).toArray();
         items.reserve(results.size());
 
+        static const QRegularExpression digitsOnlyRe(QStringLiteral("^[0-9]+$"));
         for (const QJsonValue &rv : results) {
             const QJsonObject o = rv.toObject();
             WorkshopRemoteItem it;
-            it.id = o.value(QStringLiteral("publishedfileid")).toString();
-            if (it.id.isEmpty()) {
-                it.id = QString::number(o.value(QStringLiteral("publishedfileid")).toInteger());
+            const QJsonValue rawId = o.value(QStringLiteral("publishedfileid"));
+            if (rawId.isString()) {
+                it.id = rawId.toString().trimmed();
+            } else if (rawId.isDouble()) {
+                const qint64 numId = rawId.toInteger(-1);
+                if (numId > 0) {
+                    it.id = QString::number(numId);
+                }
+            }
+            if (!digitsOnlyRe.match(it.id).hasMatch()) {
+                continue;
             }
             it.title = o.value(QStringLiteral("title")).toString().trimmed();
             it.description = o.value(QStringLiteral("short_description")).toString().trimmed();
@@ -211,14 +220,16 @@ void WorkshopApiClient::fetchImage(const QString &url, const QString &cacheKey, 
         return;
     }
 
-    // Enforce HTTPS + Steam CDN allowlist to prevent SSRF or local file:// fetches
+    // Enforce HTTPS + strict Steam CDN allowlist to prevent SSRF or local file:// fetches
     const QUrl parsed(url);
     const QString host = parsed.host().toLower();
     const bool allowedHost =
         host == QLatin1String("steamusercontent.com") || host.endsWith(QStringLiteral(".steamusercontent.com")) ||
         host == QLatin1String("steamstatic.com") || host.endsWith(QStringLiteral(".steamstatic.com")) ||
         host == QLatin1String("steamcommunity.com") || host.endsWith(QStringLiteral(".steamcommunity.com")) ||
-        host.endsWith(QStringLiteral(".akamaihd.net"));
+        host == QLatin1String("steamuserimages-a.akamaihd.net") ||
+        host == QLatin1String("steamcdn-a.akamaihd.net") ||
+        host == QLatin1String("steamcommunity-a.akamaihd.net");
     if (!parsed.isValid() || parsed.scheme().toLower() != QLatin1String("https") || !allowedHost) {
         return;
     }

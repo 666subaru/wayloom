@@ -17,6 +17,8 @@ MpvGlWidget::MpvGlWidget(QWidget *parent)
     }
 
     mpv_set_option_string(m_mpv, "terminal", "no");
+    mpv_set_option_string(m_mpv, "ytdl", "no");
+    mpv_set_option_string(m_mpv, "load-scripts", "no");
     mpv_set_option_string(m_mpv, "msg-level", "all=warn");
     mpv_set_option_string(m_mpv, "vo", "libmpv");
     mpv_set_option_string(m_mpv, "hwdec", "auto-safe");
