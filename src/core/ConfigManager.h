@@ -42,6 +42,7 @@ struct PlaylistConfig {
     QStringList items; // wallpaper dirPath or filePath
     int intervalMinutes = 15;
     bool shuffle = false;
+    bool pauseOnFullscreen = true;
     bool active = false;
     QMap<QString, QStringList> savedPlaylists;
 };

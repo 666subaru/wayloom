@@ -184,6 +184,9 @@ void LayerHostWindow::applyInputPassThrough() {
     if (QWindow *win = windowHandle()) {
         win->setFlag(Qt::WindowTransparentForInput, passThrough);
         win->setFlag(Qt::WindowDoesNotAcceptFocus, passThrough);
+        // Explicitly update the Wayland wl_surface input region mask on live toggles
+        // so disabling Interactive Mode immediately restores desktop right-click on KWin 6.
+        win->setMask(passThrough ? QRegion(0, 0, 0, 0) : QRegion());
 
         const bool isWayland = QGuiApplication::platformName().contains(QStringLiteral("wayland"), Qt::CaseInsensitive);
         if (isWayland) {

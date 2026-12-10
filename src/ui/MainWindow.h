@@ -44,6 +44,7 @@ public:
 protected:
     void closeEvent(QCloseEvent *event) override;
     void resizeEvent(QResizeEvent *event) override;
+    void showEvent(QShowEvent *event) override;
 
 private Q_SLOTS:
     void rebuildGrid();
@@ -68,6 +69,7 @@ private:
     void rebuildTagFilters();
     void rebuildCustomPropertiesUi(const WallpaperItem &item);
     void updateInspector(const WallpaperItem &item);
+    void syncInspectorToActiveWallpaper();
     void updateTabCounts();
     void loadFilterUiFromConfig();
     void saveFilterUiToConfig();

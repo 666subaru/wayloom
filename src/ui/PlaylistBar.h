@@ -42,12 +42,14 @@ private:
     QLabel *m_titleLabel = nullptr;
     QPushButton *m_addBtn = nullptr;
     QPushButton *m_playBtn = nullptr;
+    QPushButton *m_nextBtn = nullptr;
     QPushButton *m_configBtn = nullptr;
     QPushButton *m_saveBtn = nullptr;
     QPushButton *m_loadBtn = nullptr;
     QPushButton *m_clearBtn = nullptr;
     QHBoxLayout *m_thumbsLayout = nullptr;
     QWidget *m_thumbsContainer = nullptr;
+    QString m_activeItemKey;
 };
 
 } // namespace wayloom

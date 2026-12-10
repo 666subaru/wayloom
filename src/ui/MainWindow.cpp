@@ -204,6 +204,22 @@ MainWindow::MainWindow(WallpaperManager *manager, QWidget *parent)
     connect(m_manager, &WallpaperManager::errorOccurred, this, [this](const QString &err) {
         statusBar()->showMessage(QStringLiteral("Hata: ") + err, 10000);
     });
+    connect(m_manager, &WallpaperManager::activeWallpaperChanged, this,
+            [this](const QString &screenName, const WallpaperItem &item) {
+                QScreen *cur = selectedScreen();
+                if (!cur || cur->name() == screenName) {
+                    // Prefer the fully-scanned library entry when available so metadata/tags/size match
+                    const QString targetKey = itemKey(item);
+                    WallpaperItem resolved = item;
+                    for (const auto &it : m_allItems) {
+                        if (itemKey(it) == targetKey) {
+                            resolved = it;
+                            break;
+                        }
+                    }
+                    onCardClicked(resolved);
+                }
+            });
     connect(qApp, &QGuiApplication::screenAdded, this, &MainWindow::populateScreens);
     connect(qApp, &QGuiApplication::screenRemoved, this, &MainWindow::populateScreens);
 }
@@ -328,6 +344,7 @@ void MainWindow::setupUi() {
         if (m_playlistBar) {
             m_playlistBar->setActiveScreenName(m_screenCombo->currentData().toString());
         }
+        syncInspectorToActiveWallpaper();
     });
 
     m_addFolderBtn = new QPushButton(header);
@@ -961,6 +978,7 @@ void MainWindow::setupTrayIcon() {
     auto *menu = new QMenu(this);
     m_trayShowAct = menu->addAction(L("tray.show"));
     connect(m_trayShowAct, &QAction::triggered, this, [this]() {
+        syncInspectorToActiveWallpaper();
         showNormal();
         raise();
         activateWindow();
@@ -1000,7 +1018,7 @@ void MainWindow::setupTrayIcon() {
     connect(m_trayIcon, &QSystemTrayIcon::activated, this, [this](QSystemTrayIcon::ActivationReason reason) {
         if (reason == QSystemTrayIcon::Trigger || reason == QSystemTrayIcon::DoubleClick) {
             if (isVisible()) hide();
-            else { showNormal(); raise(); activateWindow(); }
+            else { syncInspectorToActiveWallpaper(); showNormal(); raise(); activateWindow(); }
         }
     });
     m_trayIcon->show();
@@ -1661,6 +1679,25 @@ void MainWindow::rebuildCustomPropertiesUi(const WallpaperItem &item) {
     m_copyJsonBtn->setVisible(hasAny);
 }
 
+void MainWindow::syncInspectorToActiveWallpaper() {
+    if (!m_manager) {
+        return;
+    }
+    const QString scrName = selectedScreen() ? selectedScreen()->name() : QString();
+    WallpaperItem active = m_manager->activeWallpaper(scrName);
+    if (!active.isValid()) {
+        return;
+    }
+    const QString targetKey = itemKey(active);
+    for (const auto &it : m_allItems) {
+        if (itemKey(it) == targetKey) {
+            active = it;
+            break;
+        }
+    }
+    onCardClicked(active);
+}
+
 void MainWindow::onCardClicked(const WallpaperItem &item) {
     m_selectedItem = item;
     const QString selKey = itemKey(item);
@@ -1873,6 +1910,11 @@ void MainWindow::resizeEvent(QResizeEvent *event) {
             m_resizeTimer->start();
         }
     }
+}
+
+void MainWindow::showEvent(QShowEvent *event) {
+    QMainWindow::showEvent(event);
+    syncInspectorToActiveWallpaper();
 }
 
 } // namespace wayloom

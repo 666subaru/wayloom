@@ -119,6 +119,7 @@ AppConfig ConfigManager::load() {
         }
         cfg.playlist.intervalMinutes = qMax(1, pl.value(QStringLiteral("intervalMinutes")).toInt(15));
         cfg.playlist.shuffle = pl.value(QStringLiteral("shuffle")).toBool(false);
+        cfg.playlist.pauseOnFullscreen = pl.value(QStringLiteral("pauseOnFullscreen")).toBool(true);
         cfg.playlist.active = pl.value(QStringLiteral("active")).toBool(false);
 
         const QJsonObject saved = pl.value(QStringLiteral("savedPlaylists")).toObject();
@@ -198,6 +199,7 @@ bool ConfigManager::save(const AppConfig &config) {
     pl.insert(QStringLiteral("items"), plItems);
     pl.insert(QStringLiteral("intervalMinutes"), config.playlist.intervalMinutes);
     pl.insert(QStringLiteral("shuffle"), config.playlist.shuffle);
+    pl.insert(QStringLiteral("pauseOnFullscreen"), config.playlist.pauseOnFullscreen);
     pl.insert(QStringLiteral("active"), config.playlist.active);
 
     QJsonObject savedPl;

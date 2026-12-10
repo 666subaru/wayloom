@@ -33,7 +33,7 @@ WallpaperManager::WallpaperManager(QObject *parent)
             });
     m_fullscreenMonitor->start();
 
-    connect(m_playlistTimer, &QTimer::timeout, this, &WallpaperManager::nextPlaylistItem);
+    connect(m_playlistTimer, &QTimer::timeout, this, &WallpaperManager::onPlaylistTimerTick);
 }
 
 WallpaperManager::~WallpaperManager() {
@@ -186,6 +186,7 @@ bool WallpaperManager::applyWallpaper(QScreen *screen, const WallpaperItem &item
 
     Q_EMIT statusChanged(QStringLiteral("[%1] %2 → %3")
                              .arg(screenName, item.title, backend->backendName()));
+    Q_EMIT activeWallpaperChanged(screenName, item);
     reapplyPowerPolicy();
     return true;
 }
@@ -319,28 +320,94 @@ void WallpaperManager::startPlaylist(const QString &screenName) {
         Q_EMIT errorOccurred(QStringLiteral("Oynatma listesi boş."));
         return;
     }
-    m_playlistScreen = screenName;
+    if (!screenName.isEmpty()) {
+        m_playlistScreen = screenName;
+    } else if (QScreen *primary = QGuiApplication::primaryScreen()) {
+        m_playlistScreen = primary->name();
+    }
     m_config.playlist.active = true;
+    m_playlistAdvanceDeferred = false;
     saveConfig();
 
     const int intervalMs = qMax(1, m_config.playlist.intervalMinutes) * 60 * 1000;
     m_playlistTimer->start(intervalMs);
-    nextPlaylistItem();
+    advancePlaylist(true);
     Q_EMIT playlistStateChanged(true, m_playlistIndex);
 }
 
 void WallpaperManager::stopPlaylist() {
     m_playlistTimer->stop();
+    m_playlistAdvanceDeferred = false;
     m_config.playlist.active = false;
     saveConfig();
     Q_EMIT playlistStateChanged(false, m_playlistIndex);
 }
 
+void WallpaperManager::updatePlaylistTimer() {
+    if (!m_playlistTimer->isActive()) {
+        return;
+    }
+    const int intervalMs = qMax(1, m_config.playlist.intervalMinutes) * 60 * 1000;
+    m_playlistTimer->start(intervalMs);
+    Q_EMIT statusChanged(QStringLiteral("Oynatma listesi süresi güncellendi: %1 dk")
+                             .arg(qMax(1, m_config.playlist.intervalMinutes)));
+}
+
+bool WallpaperManager::isPlaylistScreenBlocked() const {
+    if (m_pausedByUser) {
+        return true;
+    }
+    if (!m_fullscreenMonitor) {
+        return false;
+    }
+    if (m_fullscreenMonitor->isSessionLockedOrSleeping()) {
+        return true;
+    }
+    const QString scr = !m_playlistScreen.isEmpty()
+        ? m_playlistScreen
+        : (QGuiApplication::primaryScreen() ? QGuiApplication::primaryScreen()->name() : QString());
+    if (!scr.isEmpty() && m_fullscreenMonitor->isDisplayOff(scr)) {
+        return true;
+    }
+    if (m_config.playlist.pauseOnFullscreen && !scr.isEmpty() && m_fullscreenMonitor->isScreenObscured(scr)) {
+        return true;
+    }
+    return false;
+}
+
+void WallpaperManager::onPlaylistTimerTick() {
+    if (isPlaylistScreenBlocked()) {
+        if (!m_playlistAdvanceDeferred) {
+            m_playlistAdvanceDeferred = true;
+            Q_EMIT statusChanged(QStringLiteral("Tam ekran uygulama/kilit aktif — oynatma listesi geçişi ertelendi."));
+        }
+        return;
+    }
+    m_playlistAdvanceDeferred = false;
+    advancePlaylist(false);
+}
+
 void WallpaperManager::nextPlaylistItem() {
+    m_playlistAdvanceDeferred = false;
+    if (m_playlistTimer->isActive()) {
+        const int intervalMs = qMax(1, m_config.playlist.intervalMinutes) * 60 * 1000;
+        m_playlistTimer->start(intervalMs);
+    }
+    advancePlaylist(true);
+}
+
+void WallpaperManager::advancePlaylist(bool manual) {
+    Q_UNUSED(manual);
     const QStringList &items = m_config.playlist.items;
     if (items.isEmpty()) {
         stopPlaylist();
         return;
+    }
+
+    if (m_playlistScreen.isEmpty()) {
+        if (QScreen *primary = QGuiApplication::primaryScreen()) {
+            m_playlistScreen = primary->name();
+        }
     }
 
     if (m_config.playlist.shuffle && items.size() > 1) {
@@ -446,6 +513,14 @@ void WallpaperManager::reapplyPowerPolicy() {
             ? QStringLiteral("Tam ekran uygulama algılandı — duvar kağıdı duraklatıldı.")
             : QStringLiteral("Tam ekran uygulama kapandı — duvar kağıdı devam ediyor."));
     }
+
+    // If a scheduled playlist advance was deferred due to fullscreen/lock, advance now that it's clear
+    if (m_playlistAdvanceDeferred && m_playlistTimer->isActive() && !isPlaylistScreenBlocked()) {
+        m_playlistAdvanceDeferred = false;
+        const int intervalMs = qMax(1, m_config.playlist.intervalMinutes) * 60 * 1000;
+        m_playlistTimer->start(intervalMs);
+        advancePlaylist(false);
+    }
 }
 
 void WallpaperManager::restoreSavedWallpapers() {
@@ -478,6 +553,17 @@ QString WallpaperManager::activeBackendLabel(const QString &screenName) const {
         return it->backend->backendName();
     }
     return QStringLiteral("Inactive");
+}
+
+WallpaperItem WallpaperManager::activeWallpaper(const QString &screenName) const {
+    auto it = m_sessions.find(screenName);
+    if (it != m_sessions.end() && it->item.isValid()) {
+        return it->item;
+    }
+    if (!m_sessions.isEmpty()) {
+        return m_sessions.constBegin()->item;
+    }
+    return {};
 }
 
 } // namespace wayloom

@@ -60,21 +60,27 @@ public:
     // Playlist engine
     void startPlaylist(const QString &screenName);
     void stopPlaylist();
+    void updatePlaylistTimer();
     void nextPlaylistItem();
     bool isPlaylistRunning() const { return m_playlistTimer->isActive(); }
 
     void restoreSavedWallpapers();
     QString activeBackendLabel(const QString &screenName) const;
+    WallpaperItem activeWallpaper(const QString &screenName) const;
 
 Q_SIGNALS:
     void statusChanged(const QString &message);
     void errorOccurred(const QString &error);
     void playlistStateChanged(bool running, int currentIndex);
+    void activeWallpaperChanged(const QString &screenName, const wayloom::WallpaperItem &item);
 
 private Q_SLOTS:
     void onPowerMonitorTick();
+    void onPlaylistTimerTick();
 
 private:
+    void advancePlaylist(bool manual);
+    bool isPlaylistScreenBlocked() const;
     EnvironmentStatus m_env;
     SystemHardwareProfile m_hw;
     AppConfig m_config;
@@ -90,6 +96,7 @@ private:
     QTimer *m_playlistTimer = nullptr;
     QString m_playlistScreen;
     int m_playlistIndex = -1;
+    bool m_playlistAdvanceDeferred = false;
 };
 
 } // namespace wayloom
