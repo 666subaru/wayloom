@@ -94,7 +94,7 @@ int main(int argc, char *argv[]) {
 
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("Wayloom"));
-    app.setApplicationVersion(QStringLiteral("0.3.4"));
+    app.setApplicationVersion(QStringLiteral("0.3.5"));
     app.setOrganizationName(QStringLiteral("Wayloom"));
     app.setWindowIcon(QIcon(QStringLiteral(":/icons/wayloom.png")));
     app.setQuitOnLastWindowClosed(false);
@@ -133,6 +133,8 @@ int main(int argc, char *argv[]) {
     QCommandLineOption testPropsOpt(QStringLiteral("test-props"),
                                     QStringLiteral("JSON properties to apply during --test-bridge (e.g. '{\"songinfo\":true,\"songnumber\":3}')."),
                                     QStringLiteral("json"));
+    QCommandLineOption testPauseOpt(QStringLiteral("test-pause"),
+                                    QStringLiteral("During --test-bridge, exercise pause (audio mute + SIGSTOP) and resume (SIGCONT) cycle."));
     QCommandLineOption saveFrameOpt(QStringLiteral("save-frame"),
                                     QStringLiteral("Save the final captured frame PNG during --test-bridge."),
                                     QStringLiteral("png"));
@@ -148,6 +150,7 @@ int main(int argc, char *argv[]) {
     parser.addOption(backendOpt);
     parser.addOption(testBridgeOpt);
     parser.addOption(testPropsOpt);
+    parser.addOption(testPauseOpt);
     parser.addOption(saveFrameOpt);
     parser.addOption(selfTestOpt);
     parser.process(app);
@@ -238,6 +241,8 @@ int main(int argc, char *argv[]) {
         double bestNonBlack = 0.0;
         int exitCode = 1;
         bool propsSent = false;
+        bool pauseTested = false;
+        const bool runPauseTest = parser.isSet(testPauseOpt);
         const QString testPropsStr = parser.value(testPropsOpt);
         const QString saveFramePath = parser.value(saveFrameOpt);
 
@@ -275,6 +280,19 @@ int main(int argc, char *argv[]) {
                 out.flush();
             }
             if (nonBlack > 5.0 && capturedCount >= 5) {
+                if (runPauseTest && !pauseTested) {
+                    pauseTested = true;
+                    out << "[PAUSE-TEST] Pausing bridge (PipeWire mute + SIGSTOP)...\n";
+                    out.flush();
+                    bridge.setPaused(true);
+                    QTimer::singleShot(2500, &app, [&]() {
+                        out << "[PAUSE-TEST] Resuming bridge (SIGCONT + unmute)...\n";
+                        out.flush();
+                        bridge.setPaused(false);
+                        QTimer::singleShot(3000, &app, [&]() { finishWithSave(0); });
+                    });
+                    return;
+                }
                 if (!testPropsStr.isEmpty() && !propsSent) {
                     propsSent = true;
                     const QJsonDocument pd = QJsonDocument::fromJson(testPropsStr.toUtf8());
@@ -286,7 +304,7 @@ int main(int argc, char *argv[]) {
                         return;
                     }
                 }
-                if (testPropsStr.isEmpty()) {
+                if (testPropsStr.isEmpty() && !runPauseTest) {
                     finishWithSave(0);
                 }
             }

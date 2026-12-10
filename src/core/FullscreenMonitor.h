@@ -24,6 +24,8 @@ public:
 
     bool isScreenObscured(const QString &screenName) const;
     bool isAnyScreenObscured() const { return !m_obscuredOutputs.isEmpty(); }
+    bool isSessionLockedOrSleeping() const { return m_screenLocked || m_systemSleeping; }
+    bool isDisplayOff(const QString &screenName) const;
     QString backendMode() const { return m_backendMode; }
 
 public Q_SLOTS:
@@ -32,19 +34,31 @@ public Q_SLOTS:
 
 Q_SIGNALS:
     void obscuredOutputsChanged(const QSet<QString> &outputs);
+    void sessionStateChanged(bool lockedOrSleeping);
 
 private Q_SLOTS:
     void onFallbackPoll();
+    void onScreenSaverActiveChanged(bool active);
+    void onPrepareForSleep(bool sleeping);
+    void onLoginSessionLock();
+    void onLoginSessionUnlock();
 
 private:
     bool startKWinMonitor();
     void stopKWinMonitor();
+    void startSessionMonitors();
+    void stopSessionMonitors();
     void applyOutputs(const QSet<QString> &outputs);
+    void notifySessionStateIfChanged(bool prevState);
 
     QString m_backendMode;
     QString m_kwinScriptPath;
+    QString m_loginSessionPath;
     bool m_kwinLoaded = false;
     bool m_dbusRegistered = false;
+    bool m_sessionMonitorsActive = false;
+    bool m_screenLocked = false;
+    bool m_systemSleeping = false;
 
     QTimer *m_pollTimer = nullptr;
     QProcess *m_pollProc = nullptr;

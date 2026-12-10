@@ -728,6 +728,7 @@ void ProtonBridgeBackend::cleanupIsolatedPrefix(const EnvironmentStatus &env, co
     const QVector<pid_t> stale = findStalePids();
     if (!stale.isEmpty()) {
         for (pid_t pid : stale) {
+            ::kill(pid, SIGCONT);
             ::kill(pid, SIGTERM);
         }
         QThread::msleep(250);
@@ -758,6 +759,8 @@ ProtonBridgeBackend::ProtonBridgeBackend(const EnvironmentStatus &env,
     , m_displayPollTimer(new QTimer(this))
     , m_frameWatchdogTimer(new QTimer(this))
     , m_crashWatchTimer(new QTimer(this))
+    , m_freezeTimer(new QTimer(this))
+    , m_audioGuardTimer(new QTimer(this))
     , m_propsFlushTimer(new QTimer(this)) {
     qRegisterMetaType<wayloom::CapturedFrame>("wayloom::CapturedFrame");
 
@@ -775,6 +778,11 @@ ProtonBridgeBackend::ProtonBridgeBackend(const EnvironmentStatus &env,
     connect(m_frameWatchdogTimer, &QTimer::timeout, this, &ProtonBridgeBackend::onFrameWatchdog);
     m_crashWatchTimer->setInterval(1500);
     connect(m_crashWatchTimer, &QTimer::timeout, this, &ProtonBridgeBackend::onCrashWatchTick);
+    m_freezeTimer->setSingleShot(true);
+    m_freezeTimer->setInterval(140);
+    connect(m_freezeTimer, &QTimer::timeout, this, &ProtonBridgeBackend::onFreezeTimer);
+    m_audioGuardTimer->setInterval(1500);
+    connect(m_audioGuardTimer, &QTimer::timeout, this, &ProtonBridgeBackend::onAudioGuardTick);
     m_propsFlushTimer->setSingleShot(true);
     m_propsFlushTimer->setInterval(140);
     connect(m_propsFlushTimer, &QTimer::timeout, this, &ProtonBridgeBackend::flushPendingProperties);
@@ -1046,6 +1054,7 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
     cleanupIsolatedPrefix(m_env, rt.protonScript);
 
     const QString compatDir = isolatedCompatDataPath(rt);
+    m_activeCompatDir = compatDir;
     const QString weDir = QFileInfo(m_env.wallpaperEngineExe).absolutePath();
     m_activeWeDir = weDir;
     m_mdmpSnapshot = listCrashDumps(weDir);
@@ -1272,6 +1281,9 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
     m_displayPollTimer->start(500);
     m_frameWatchdogTimer->start(45000);
     m_crashWatchTimer->start();
+    if (m_muted || m_paused) {
+        m_audioGuardTimer->start();
+    }
 
     // Queue volume, playback speed, and any saved custom properties once started
     schedulePropertiesFlush();
@@ -1554,7 +1566,19 @@ void ProtonBridgeBackend::stopBridgeRuntimeOnly() {
     m_displayPollTimer->stop();
     m_frameWatchdogTimer->stop();
     m_crashWatchTimer->stop();
+    m_freezeTimer->stop();
+    m_audioGuardTimer->stop();
     m_propsFlushTimer->stop();
+    if (m_audioDumpProc) {
+        m_audioDumpProc->disconnect(this);
+        if (m_audioDumpProc->state() != QProcess::NotRunning) {
+            m_audioDumpProc->kill();
+            m_audioDumpProc->waitForFinished(200);
+        }
+        m_audioDumpProc->deleteLater();
+        m_audioDumpProc = nullptr;
+    }
+    freezeWallpaperProcesses(false);
     m_pwCapturer.stop();
     m_x11Capturer.disconnect();
     m_inputBridge.disconnect();
@@ -1569,6 +1593,7 @@ void ProtonBridgeBackend::stopBridgeRuntimeOnly() {
         const qint64 pid = m_bridgeProcess->processId();
         if (m_bridgeProcess->state() != QProcess::NotRunning) {
             if (pid > 0) {
+                ::kill(-static_cast<pid_t>(pid), SIGCONT);
                 ::kill(-static_cast<pid_t>(pid), SIGTERM);
             }
             m_bridgeProcess->terminate();
@@ -1595,20 +1620,272 @@ void ProtonBridgeBackend::stop() {
     stopBridgeRuntimeOnly();
 }
 
+QVector<qint64> ProtonBridgeBackend::findWallpaperProcessPids() const {
+    QVector<qint64> pids;
+    if (m_activeCompatDir.isEmpty()) {
+        return pids;
+    }
+    const QByteArray compatMarker = QByteArray("STEAM_COMPAT_DATA_PATH=") + m_activeCompatDir.toUtf8();
+    const QByteArray pfxMarker = QByteArray("WINEPREFIX=") + m_activeCompatDir.toUtf8();
+    QDir procDir(QStringLiteral("/proc"));
+    const QStringList entries = procDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+    for (const QString &entry : entries) {
+        bool ok = false;
+        const qint64 pid = entry.toLongLong(&ok);
+        if (!ok || pid <= 1) {
+            continue;
+        }
+        QFile commFile(QStringLiteral("/proc/%1/comm").arg(pid));
+        if (!commFile.open(QIODevice::ReadOnly)) {
+            continue;
+        }
+        const QByteArray comm = commFile.readAll().trimmed().toLower();
+        // Only target Wallpaper Engine render processes (never wineserver, cmd.exe, or gamescope)
+        if (!comm.startsWith("wallpaper64") &&
+            !comm.startsWith("wallpaper32") &&
+            !comm.startsWith("webwallpaper")) {
+            continue;
+        }
+        QFile envFile(QStringLiteral("/proc/%1/environ").arg(pid));
+        if (!envFile.open(QIODevice::ReadOnly)) {
+            continue;
+        }
+        const QByteArray raw = envFile.readAll();
+        if (raw.contains(compatMarker) || raw.contains(pfxMarker)) {
+            pids.append(pid);
+        }
+    }
+    return pids;
+}
+
+void ProtonBridgeBackend::freezeWallpaperProcesses(bool freeze) {
+    if (freeze) {
+        const QVector<qint64> pids = findWallpaperProcessPids();
+        for (qint64 pid : pids) {
+            if (!m_frozenPids.contains(pid)) {
+                if (::kill(static_cast<pid_t>(pid), SIGSTOP) == 0) {
+                    m_frozenPids.append(pid);
+                }
+            }
+        }
+        if (!m_frozenPids.isEmpty()) {
+            appendLog(QStringLiteral("[Wayloom] Froze %1 wallpaper process(es) (SIGSTOP) — 0% GPU & audio silenced")
+                          .arg(m_frozenPids.size()), false);
+        }
+    } else {
+        QSet<qint64> toWake;
+        for (qint64 pid : m_frozenPids) {
+            toWake.insert(pid);
+        }
+        for (qint64 pid : findWallpaperProcessPids()) {
+            toWake.insert(pid);
+        }
+        const bool hadFrozen = !m_frozenPids.isEmpty();
+        m_frozenPids.clear();
+        for (qint64 pid : toWake) {
+            ::kill(static_cast<pid_t>(pid), SIGCONT);
+        }
+        if (hadFrozen) {
+            appendLog(QStringLiteral("[Wayloom] Resumed wallpaper process(es) (SIGCONT)"), false);
+        }
+    }
+}
+
+void ProtonBridgeBackend::setBridgeAudioStreamsMuted(bool mute) {
+    m_audioMuteTarget = mute;
+    if (m_stopping || m_activeCompatDir.isEmpty()) {
+        return;
+    }
+    if (m_audioDumpProc && m_audioDumpProc->state() != QProcess::NotRunning) {
+        m_audioMutePending = true;
+        return;
+    }
+    const QVector<qint64> wePids = findWallpaperProcessPids();
+    if (wePids.isEmpty()) {
+        return;
+    }
+    QSet<QString> pidStrings;
+    for (qint64 p : wePids) {
+        pidStrings.insert(QString::number(p));
+    }
+
+    const QString pwDump = QStandardPaths::findExecutable(QStringLiteral("pw-dump"));
+    const QString wpctl = QStandardPaths::findExecutable(QStringLiteral("wpctl"));
+    if (!pwDump.isEmpty() && !wpctl.isEmpty()) {
+        if (m_audioDumpProc) {
+            m_audioDumpProc->deleteLater();
+        }
+        m_audioDumpProc = new QProcess(this);
+        m_audioDumpProc->setProcessEnvironment(cleanHostEnvironment());
+        connect(m_audioDumpProc, &QProcess::finished, this,
+                [this, wpctl, pidStrings, mute](int exitCode, QProcess::ExitStatus) {
+            if (!m_audioDumpProc) return;
+            const QByteArray raw = m_audioDumpProc->readAllStandardOutput();
+            m_audioDumpProc->deleteLater();
+            m_audioDumpProc = nullptr;
+
+            if (exitCode == 0 && !raw.isEmpty()) {
+                const QJsonDocument doc = QJsonDocument::fromJson(raw);
+                if (doc.isArray()) {
+                    int touched = 0;
+                    for (const QJsonValue &val : doc.array()) {
+                        const QJsonObject obj = val.toObject();
+                        if (obj.value(QStringLiteral("type")).toString() != QLatin1String("PipeWire:Interface:Node")) {
+                            continue;
+                        }
+                        const QJsonObject props = obj.value(QStringLiteral("info")).toObject()
+                                                      .value(QStringLiteral("props")).toObject();
+                        const QString mediaClass = props.value(QStringLiteral("media.class")).toString();
+                        if (!mediaClass.contains(QStringLiteral("Stream/Output/Audio"), Qt::CaseInsensitive)) {
+                            continue;
+                        }
+                        const QString nodePid = props.value(QStringLiteral("application.process.id")).toVariant().toString();
+                        if (!pidStrings.contains(nodePid)) {
+                            continue;
+                        }
+                        const int nodeId = obj.value(QStringLiteral("id")).toInt(0);
+                        if (nodeId > 0) {
+                            QProcess wp;
+                            wp.setProgram(wpctl);
+                            wp.setArguments({QStringLiteral("set-mute"), QString::number(nodeId),
+                                             mute ? QStringLiteral("1") : QStringLiteral("0")});
+                            wp.setProcessEnvironment(cleanHostEnvironment());
+                            wp.startDetached();
+                            ++touched;
+                        }
+                    }
+                    if (touched > 0) {
+                        appendLog(QStringLiteral("[Wayloom] PipeWire audio %1 on %2 stream(s)")
+                                      .arg(mute ? QStringLiteral("muted") : QStringLiteral("unmuted"))
+                                      .arg(touched), false);
+                    }
+                }
+            }
+            if (m_audioMutePending && !m_stopping) {
+                m_audioMutePending = false;
+                setBridgeAudioStreamsMuted(m_audioMuteTarget);
+            }
+        });
+        m_audioDumpProc->start(pwDump, {});
+        return;
+    }
+
+    // Fallback for PulseAudio-only setups without PipeWire/wpctl
+    const QString pactl = QStandardPaths::findExecutable(QStringLiteral("pactl"));
+    if (!pactl.isEmpty()) {
+        if (m_audioDumpProc) {
+            m_audioDumpProc->deleteLater();
+        }
+        m_audioDumpProc = new QProcess(this);
+        m_audioDumpProc->setProcessEnvironment(cleanHostEnvironment());
+        connect(m_audioDumpProc, &QProcess::finished, this,
+                [this, pactl, pidStrings, mute](int exitCode, QProcess::ExitStatus) {
+            if (!m_audioDumpProc) return;
+            const QString text = QString::fromUtf8(m_audioDumpProc->readAllStandardOutput());
+            m_audioDumpProc->deleteLater();
+            m_audioDumpProc = nullptr;
+            if (exitCode == 0) {
+                static const QRegularExpression sinkRe(QStringLiteral(R"re(Sink Input #(\d+))re"));
+                static const QRegularExpression pidRe(QStringLiteral(R"re(application\.process\.id\s*=\s*"(\d+)")re"));
+                QString currentIdx;
+                for (const QString &line : text.split(QLatin1Char('\n'))) {
+                    const auto sm = sinkRe.match(line);
+                    if (sm.hasMatch()) {
+                        currentIdx = sm.captured(1);
+                        continue;
+                    }
+                    const auto pm = pidRe.match(line);
+                    if (pm.hasMatch() && !currentIdx.isEmpty() && pidStrings.contains(pm.captured(1))) {
+                        QProcess pa;
+                        pa.setProgram(pactl);
+                        pa.setArguments({QStringLiteral("set-sink-input-mute"), currentIdx,
+                                         mute ? QStringLiteral("1") : QStringLiteral("0")});
+                        pa.setProcessEnvironment(cleanHostEnvironment());
+                        pa.startDetached();
+                        currentIdx.clear();
+                    }
+                }
+            }
+            if (m_audioMutePending && !m_stopping) {
+                m_audioMutePending = false;
+                setBridgeAudioStreamsMuted(m_audioMuteTarget);
+            }
+        });
+        m_audioDumpProc->start(pactl, {QStringLiteral("list"), QStringLiteral("sink-inputs")});
+    }
+}
+
+void ProtonBridgeBackend::onFreezeTimer() {
+    if (m_paused && !m_stopping && m_bridgeProcess) {
+        freezeWallpaperProcesses(true);
+    }
+}
+
+void ProtonBridgeBackend::onAudioGuardTick() {
+    if (m_stopping || !m_bridgeProcess) {
+        m_audioGuardTimer->stop();
+        return;
+    }
+    if (m_paused || m_muted) {
+        setBridgeAudioStreamsMuted(true);
+        if (m_paused && m_frozenPids.isEmpty() && !m_freezeTimer->isActive()) {
+            freezeWallpaperProcesses(true);
+        }
+    } else {
+        m_audioGuardTimer->stop();
+    }
+}
+
 void ProtonBridgeBackend::setPaused(bool paused) {
     if (m_paused == paused) {
         return;
     }
     m_paused = paused;
-    if (m_bridgeProcess && !m_stopping) {
-        sendControlCommand({QStringLiteral("-control"),
-                            paused ? QStringLiteral("pause") : QStringLiteral("play")});
-    }
     if (paused) {
+        // 1) Silence all PipeWire/PulseAudio audio streams immediately (<10ms)
+        setBridgeAudioStreamsMuted(true);
+        m_audioGuardTimer->start();
+
+        // 2) Send Wallpaper Engine pause commands (both -location for -playInWindow and global)
+        if (m_bridgeProcess && !m_stopping && m_frozenPids.isEmpty()) {
+            sendControlCommand({QStringLiteral("-control"), QStringLiteral("pause"),
+                                QStringLiteral("-location"), m_windowTitle});
+            sendControlCommand({QStringLiteral("-control"), QStringLiteral("pause")});
+        }
+
+        // 3) Stop X11 capture polling and freeze wallpaper64.exe after brief mute grace
         if (m_captureTimer && m_captureTimer->isActive()) {
             m_captureTimer->stop();
         }
+        if (m_bridgeProcess && !m_stopping) {
+            m_freezeTimer->start();
+        }
     } else {
+        // 1) Cancel pending freeze and wake wallpaper64.exe immediately
+        m_freezeTimer->stop();
+        freezeWallpaperProcesses(false);
+
+        // 2) Resume Wallpaper Engine playback
+        if (m_bridgeProcess && !m_stopping) {
+            sendControlCommand({QStringLiteral("-control"), QStringLiteral("play"),
+                                QStringLiteral("-location"), m_windowTitle});
+            sendControlCommand({QStringLiteral("-control"), QStringLiteral("play")});
+            if (m_propsDeferredWhileFrozen) {
+                m_propsDeferredWhileFrozen = false;
+                schedulePropertiesFlush();
+            }
+        }
+
+        // 3) Restore PipeWire audio mute state according to user's mute preference
+        if (!m_muted) {
+            m_audioGuardTimer->stop();
+        }
+        QTimer::singleShot(80, this, [this]() {
+            if (!m_stopping && !m_paused) {
+                setBridgeAudioStreamsMuted(m_muted);
+            }
+        });
+
         if (m_captureTimer && !m_captureTimer->isActive() && m_x11Capturer.isConnected()) {
             m_captureTimer->start(qMax(8, 1000 / m_fpsLimit));
         }
@@ -1623,7 +1900,13 @@ void ProtonBridgeBackend::setVolume(int volume) {
 
 void ProtonBridgeBackend::setMuted(bool muted) {
     m_muted = muted;
-    if (m_bridgeProcess && !m_stopping) {
+    setBridgeAudioStreamsMuted(m_paused || m_muted);
+    if (m_paused || m_muted) {
+        m_audioGuardTimer->start();
+    } else {
+        m_audioGuardTimer->stop();
+    }
+    if (m_bridgeProcess && !m_stopping && m_frozenPids.isEmpty()) {
         sendControlCommand({QStringLiteral("-control"),
                             muted ? QStringLiteral("mute") : QStringLiteral("unmute")});
     }
@@ -1691,6 +1974,10 @@ void ProtonBridgeBackend::schedulePropertiesFlush() {
 
 void ProtonBridgeBackend::flushPendingProperties() {
     if (!m_bridgeProcess || m_stopping || m_flatProps.isEmpty()) {
+        return;
+    }
+    if (!m_frozenPids.isEmpty()) {
+        m_propsDeferredWhileFrozen = true;
         return;
     }
     // Official Wallpaper Engine CLI requires FLAT JSON wrapped in RAW~(...)~END

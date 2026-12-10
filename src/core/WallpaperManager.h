@@ -85,6 +85,7 @@ private:
     bool m_pausedByUser = false;
     bool m_pausedByBattery = false;
     bool m_pausedByFullscreen = false;
+    bool m_pausedBySession = false;
 
     QTimer *m_playlistTimer = nullptr;
     QString m_playlistScreen;

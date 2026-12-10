@@ -110,11 +110,16 @@ private Q_SLOTS:
     void onPipeWireFrame(const wayloom::CapturedFrame &frame);
     void onFrameWatchdog();
     void onCrashWatchTick();
+    void onFreezeTimer();
+    void onAudioGuardTick();
     void flushPendingProperties();
 
 private:
     bool launchWithCurrentStrategy(bool appendLogFile = false);
     void stopBridgeRuntimeOnly();
+    QVector<qint64> findWallpaperProcessPids() const;
+    void freezeWallpaperProcesses(bool freeze);
+    void setBridgeAudioStreamsMuted(bool mute);
     QSet<QString> listCrashDumps(const QString &weDir) const;
     QString findNewCrashDump() const;
     ProtonRuntime selectProtonRuntime() const;
@@ -144,15 +149,23 @@ private:
     CapturedFrame m_lastSnapshot;
 
     QProcess *m_bridgeProcess = nullptr;
+    QProcess *m_audioDumpProc = nullptr;
     QTimer *m_captureTimer = nullptr;
     QTimer *m_displayPollTimer = nullptr;
     QTimer *m_frameWatchdogTimer = nullptr;
     QTimer *m_crashWatchTimer = nullptr;
+    QTimer *m_freezeTimer = nullptr;
+    QTimer *m_audioGuardTimer = nullptr;
     QTimer *m_propsFlushTimer = nullptr;
 
     WallpaperItem m_currentItem;
     ProtonRuntime m_activeRuntime;
     QString m_activeWeDir;
+    QString m_activeCompatDir;
+    QVector<qint64> m_frozenPids;
+    bool m_audioMuteTarget = false;
+    bool m_audioMutePending = false;
+    bool m_propsDeferredWhileFrozen = false;
     QSet<QString> m_mdmpSnapshot;
     QString m_forcedRuntimeScript;
     bool m_disableWineDmo = false;

@@ -21,10 +21,14 @@ WallpaperManager::WallpaperManager(QObject *parent)
     , m_fullscreenMonitor(new FullscreenMonitor(this))
     , m_playlistTimer(new QTimer(this)) {
     connect(m_powerTimer, &QTimer::timeout, this, &WallpaperManager::onPowerMonitorTick);
-    m_powerTimer->start(5000);
+    m_powerTimer->start(2000);
 
     connect(m_fullscreenMonitor, &FullscreenMonitor::obscuredOutputsChanged,
             this, [this](const QSet<QString> &) {
+                reapplyPowerPolicy();
+            });
+    connect(m_fullscreenMonitor, &FullscreenMonitor::sessionStateChanged,
+            this, [this](bool) {
                 reapplyPowerPolicy();
             });
     m_fullscreenMonitor->start();
@@ -389,18 +393,24 @@ void WallpaperManager::reapplyPowerPolicy() {
     const bool fsPausePolicy = (m_config.onFullscreenAction == QLatin1String("pause"));
     const bool fsFps30Policy = (m_config.onFullscreenAction == QLatin1String("fps30"));
 
+    const bool sessionLockedOrSleeping = m_fullscreenMonitor && m_fullscreenMonitor->isSessionLockedOrSleeping();
     bool anyFsPaused = false;
+    bool anySessionPaused = false;
     for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it) {
         const QString &screenName = it.key();
         ActiveScreenSession &s = it.value();
         if (!s.backend) continue;
+
+        const bool displayOff = m_fullscreenMonitor && m_fullscreenMonitor->isDisplayOff(screenName);
+        const bool sessionPause = sessionLockedOrSleeping || displayOff;
+        if (sessionPause) anySessionPaused = true;
 
         const bool screenObscured = m_fullscreenMonitor && m_fullscreenMonitor->isScreenObscured(screenName);
         const bool fsPause = screenObscured && fsPausePolicy;
         const bool fsFps30 = screenObscured && fsFps30Policy;
         if (fsPause) anyFsPaused = true;
 
-        const bool wantPause = m_pausedByUser || battPause || fsPause;
+        const bool wantPause = m_pausedByUser || sessionPause || battPause || fsPause;
         const bool wantFps30 = !wantPause && (battFps30 || fsFps30);
 
         if (wantPause != s.effectivelyPaused) {
@@ -414,6 +424,13 @@ void WallpaperManager::reapplyPowerPolicy() {
                 : 60;
             s.backend->setFpsLimit(wantFps30 ? 30 : baseFps);
         }
+    }
+
+    if (anySessionPaused != m_pausedBySession) {
+        m_pausedBySession = anySessionPaused;
+        Q_EMIT statusChanged(anySessionPaused
+            ? QStringLiteral("Ekran kilitlendi veya kapandı — duvar kağıdı ve ses duraklatıldı.")
+            : QStringLiteral("Ekran açıldı — duvar kağıdı devam ediyor."));
     }
 
     if (battPause != m_pausedByBattery) {

@@ -5,6 +5,7 @@
 #include <QDBusConnection>
 #include <QDBusConnectionInterface>
 #include <QDBusInterface>
+#include <QDBusObjectPath>
 #include <QDBusReply>
 #include <QDebug>
 #include <QDir>
@@ -13,6 +14,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QStandardPaths>
+#include <unistd.h>
 
 namespace wayloom {
 
@@ -55,6 +57,8 @@ FullscreenMonitor::~FullscreenMonitor() {
 }
 
 void FullscreenMonitor::start() {
+    startSessionMonitors();
+
     if (!m_backendMode.isEmpty()) {
         return;
     }
@@ -100,8 +104,219 @@ void FullscreenMonitor::stop() {
         m_pollProc = nullptr;
     }
     stopKWinMonitor();
+    stopSessionMonitors();
     m_backendMode.clear();
     m_obscuredOutputs.clear();
+    m_screenLocked = false;
+    m_systemSleeping = false;
+}
+
+bool FullscreenMonitor::isDisplayOff(const QString &screenName) const {
+    if (screenName.isEmpty()) {
+        return false;
+    }
+    QDir drmDir(QStringLiteral("/sys/class/drm"));
+    if (!drmDir.exists()) {
+        return false;
+    }
+    const QString suffix = QLatin1Char('-') + screenName;
+    const QStringList entries = drmDir.entryList(QDir::Dirs | QDir::NoDotAndDotDot);
+    for (const QString &entry : entries) {
+        if (!entry.startsWith(QStringLiteral("card")) || !entry.endsWith(suffix)) {
+            continue;
+        }
+        const QString base = drmDir.filePath(entry);
+        QFile statusFile(base + QStringLiteral("/status"));
+        if (statusFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            const QString st = QString::fromUtf8(statusFile.readAll()).trimmed().toLower();
+            if (st != QLatin1String("connected")) {
+                continue;
+            }
+        }
+        QFile dpmsFile(base + QStringLiteral("/dpms"));
+        if (dpmsFile.open(QIODevice::ReadOnly | QIODevice::Text)) {
+            const QString dpms = QString::fromUtf8(dpmsFile.readAll()).trimmed().toLower();
+            if (!dpms.isEmpty() && dpms != QLatin1String("on")) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+void FullscreenMonitor::notifySessionStateIfChanged(bool prevState) {
+    const bool now = isSessionLockedOrSleeping();
+    if (now != prevState) {
+        qInfo() << "[FullscreenMonitor] Session state changed: locked=" << m_screenLocked
+                << "sleeping=" << m_systemSleeping;
+        Q_EMIT sessionStateChanged(now);
+    }
+}
+
+void FullscreenMonitor::onScreenSaverActiveChanged(bool active) {
+    const bool prev = isSessionLockedOrSleeping();
+    m_screenLocked = active;
+    notifySessionStateIfChanged(prev);
+}
+
+void FullscreenMonitor::onPrepareForSleep(bool sleeping) {
+    const bool prev = isSessionLockedOrSleeping();
+    m_systemSleeping = sleeping;
+    notifySessionStateIfChanged(prev);
+}
+
+void FullscreenMonitor::onLoginSessionLock() {
+    const bool prev = isSessionLockedOrSleeping();
+    m_screenLocked = true;
+    notifySessionStateIfChanged(prev);
+}
+
+void FullscreenMonitor::onLoginSessionUnlock() {
+    const bool prev = isSessionLockedOrSleeping();
+    m_screenLocked = false;
+    notifySessionStateIfChanged(prev);
+}
+
+void FullscreenMonitor::startSessionMonitors() {
+    if (m_sessionMonitorsActive) {
+        return;
+    }
+    m_sessionMonitorsActive = true;
+
+    // 1) Session bus: org.freedesktop.ScreenSaver (KDE Plasma / GNOME / Xfce / Cinnamon)
+    QDBusConnection sessionBus = QDBusConnection::sessionBus();
+    if (sessionBus.isConnected()) {
+        sessionBus.connect(
+            QStringLiteral("org.freedesktop.ScreenSaver"),
+            QStringLiteral("/ScreenSaver"),
+            QStringLiteral("org.freedesktop.ScreenSaver"),
+            QStringLiteral("ActiveChanged"),
+            this,
+            SLOT(onScreenSaverActiveChanged(bool)));
+        sessionBus.connect(
+            QStringLiteral("org.freedesktop.ScreenSaver"),
+            QStringLiteral("/org/freedesktop/ScreenSaver"),
+            QStringLiteral("org.freedesktop.ScreenSaver"),
+            QStringLiteral("ActiveChanged"),
+            this,
+            SLOT(onScreenSaverActiveChanged(bool)));
+
+        QDBusInterface ss(
+            QStringLiteral("org.freedesktop.ScreenSaver"),
+            QStringLiteral("/ScreenSaver"),
+            QStringLiteral("org.freedesktop.ScreenSaver"),
+            sessionBus);
+        if (ss.isValid()) {
+            QDBusReply<bool> activeReply = ss.call(QStringLiteral("GetActive"));
+            if (activeReply.isValid() && activeReply.value()) {
+                m_screenLocked = true;
+            }
+        }
+    }
+
+    // 2) System bus: systemd-logind PrepareForSleep + session Lock/Unlock
+    QDBusConnection sysBus = QDBusConnection::systemBus();
+    if (sysBus.isConnected()) {
+        sysBus.connect(
+            QStringLiteral("org.freedesktop.login1"),
+            QStringLiteral("/org/freedesktop/login1"),
+            QStringLiteral("org.freedesktop.login1.Manager"),
+            QStringLiteral("PrepareForSleep"),
+            this,
+            SLOT(onPrepareForSleep(bool)));
+
+        QDBusInterface loginMgr(
+            QStringLiteral("org.freedesktop.login1"),
+            QStringLiteral("/org/freedesktop/login1"),
+            QStringLiteral("org.freedesktop.login1.Manager"),
+            sysBus);
+        if (loginMgr.isValid()) {
+            QString sessionPath;
+            QDBusReply<QDBusObjectPath> byPid = loginMgr.call(
+                QStringLiteral("GetSessionByPID"), static_cast<quint32>(::getpid()));
+            if (byPid.isValid()) {
+                sessionPath = byPid.value().path();
+            } else {
+                const QString xdgId = qEnvironmentVariable("XDG_SESSION_ID");
+                if (!xdgId.isEmpty()) {
+                    QDBusReply<QDBusObjectPath> byId = loginMgr.call(QStringLiteral("GetSession"), xdgId);
+                    if (byId.isValid()) {
+                        sessionPath = byId.value().path();
+                    }
+                }
+            }
+            if (!sessionPath.isEmpty()) {
+                m_loginSessionPath = sessionPath;
+                sysBus.connect(
+                    QStringLiteral("org.freedesktop.login1"),
+                    m_loginSessionPath,
+                    QStringLiteral("org.freedesktop.login1.Session"),
+                    QStringLiteral("Lock"),
+                    this,
+                    SLOT(onLoginSessionLock()));
+                sysBus.connect(
+                    QStringLiteral("org.freedesktop.login1"),
+                    m_loginSessionPath,
+                    QStringLiteral("org.freedesktop.login1.Session"),
+                    QStringLiteral("Unlock"),
+                    this,
+                    SLOT(onLoginSessionUnlock()));
+            }
+        }
+    }
+}
+
+void FullscreenMonitor::stopSessionMonitors() {
+    if (!m_sessionMonitorsActive) {
+        return;
+    }
+    m_sessionMonitorsActive = false;
+
+    QDBusConnection sessionBus = QDBusConnection::sessionBus();
+    if (sessionBus.isConnected()) {
+        sessionBus.disconnect(
+            QStringLiteral("org.freedesktop.ScreenSaver"),
+            QStringLiteral("/ScreenSaver"),
+            QStringLiteral("org.freedesktop.ScreenSaver"),
+            QStringLiteral("ActiveChanged"),
+            this,
+            SLOT(onScreenSaverActiveChanged(bool)));
+        sessionBus.disconnect(
+            QStringLiteral("org.freedesktop.ScreenSaver"),
+            QStringLiteral("/org/freedesktop/ScreenSaver"),
+            QStringLiteral("org.freedesktop.ScreenSaver"),
+            QStringLiteral("ActiveChanged"),
+            this,
+            SLOT(onScreenSaverActiveChanged(bool)));
+    }
+
+    QDBusConnection sysBus = QDBusConnection::systemBus();
+    if (sysBus.isConnected()) {
+        sysBus.disconnect(
+            QStringLiteral("org.freedesktop.login1"),
+            QStringLiteral("/org/freedesktop/login1"),
+            QStringLiteral("org.freedesktop.login1.Manager"),
+            QStringLiteral("PrepareForSleep"),
+            this,
+            SLOT(onPrepareForSleep(bool)));
+        if (!m_loginSessionPath.isEmpty()) {
+            sysBus.disconnect(
+                QStringLiteral("org.freedesktop.login1"),
+                m_loginSessionPath,
+                QStringLiteral("org.freedesktop.login1.Session"),
+                QStringLiteral("Lock"),
+                this,
+                SLOT(onLoginSessionLock()));
+            sysBus.disconnect(
+                QStringLiteral("org.freedesktop.login1"),
+                m_loginSessionPath,
+                QStringLiteral("org.freedesktop.login1.Session"),
+                QStringLiteral("Unlock"),
+                this,
+                SLOT(onLoginSessionUnlock()));
+            m_loginSessionPath.clear();
+        }
+    }
 }
 
 bool FullscreenMonitor::isScreenObscured(const QString &screenName) const {
