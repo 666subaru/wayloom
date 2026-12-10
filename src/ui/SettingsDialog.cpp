@@ -188,15 +188,34 @@ SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
     form->setSpacing(10);
 
     m_protonCombo = new QComboBox(engineTab);
-    for (const ProtonRuntime &rt : m_manager->environment().protonRuntimes) {
-        const QString label = rt.requiresSlr ? (rt.name + QStringLiteral(" (SLR)")) : rt.name;
-        m_protonCombo->addItem(label, rt.protonScript);
-    }
-    if (m_protonCombo->count() == 0) {
+    if (m_manager->environment().protonRuntimes.isEmpty()) {
         m_protonCombo->addItem(QStringLiteral("Proton bulunamadı"), QString());
-    } else if (!m_manager->config().preferredProton.isEmpty()) {
-        int idx = m_protonCombo->findData(m_manager->config().preferredProton);
-        if (idx >= 0) m_protonCombo->setCurrentIndex(idx);
+    } else {
+        const ProtonRuntime &bestRt = m_manager->environment().protonRuntimes.first();
+        m_protonCombo->addItem(
+            QStringLiteral("Otomatik — Önerilen (%1)").arg(bestRt.name),
+            QString());
+        for (const ProtonRuntime &rt : m_manager->environment().protonRuntimes) {
+            QStringList tags;
+            if (rt.isVideoTextureSafe() && rt.hasFullMediaCodecs) {
+                tags << QStringLiteral("Önerilen • Video Doku");
+            } else if (rt.majorVersion >= 11) {
+                tags << QStringLiteral("Wine 11");
+            }
+            if (rt.requiresSlr) {
+                tags << QStringLiteral("SLR");
+            }
+            const QString label = tags.isEmpty()
+                ? rt.name
+                : QStringLiteral("%1 (%2)").arg(rt.name, tags.join(QStringLiteral(" • ")));
+            m_protonCombo->addItem(label, rt.protonScript);
+        }
+        if (m_manager->config().preferredProton.isEmpty()) {
+            m_protonCombo->setCurrentIndex(0);
+        } else {
+            const int idx = m_protonCombo->findData(m_manager->config().preferredProton);
+            m_protonCombo->setCurrentIndex(idx >= 0 ? idx : 0);
+        }
     }
 
     m_headlessGamescopeCheck = new QCheckBox(L("set.headless"), engineTab);

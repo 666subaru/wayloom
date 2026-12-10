@@ -94,7 +94,7 @@ int main(int argc, char *argv[]) {
 
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("Wayloom"));
-    app.setApplicationVersion(QStringLiteral("0.3.2"));
+    app.setApplicationVersion(QStringLiteral("0.3.3"));
     app.setOrganizationName(QStringLiteral("Wayloom"));
     app.setWindowIcon(QIcon(QStringLiteral(":/icons/wayloom.png")));
     app.setQuitOnLastWindowClosed(false);
@@ -166,7 +166,11 @@ int main(int argc, char *argv[]) {
         out << "linux-wallpaperengine: " << (env.linuxWallpaperEnginePath.isEmpty() ? "(not found)" : env.linuxWallpaperEnginePath) << "\n";
         out << "Proton Runtimes (" << env.protonRuntimes.size() << "):\n";
         for (const auto &rt : env.protonRuntimes) {
-            out << "  - " << rt.name << " => " << rt.protonScript << "\n";
+            out << "  - " << rt.name
+                << " [v" << rt.majorVersion
+                << (rt.hasFullMediaCodecs ? ", full-codecs" : ", stock")
+                << (rt.isVideoTextureSafe() ? ", video-tex-safe" : ", wine11")
+                << "] => " << rt.protonScript << "\n";
         }
 
         wayloom::WorkshopScanner scanner;

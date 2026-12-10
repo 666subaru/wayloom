@@ -291,11 +291,138 @@ QString ProtonBridgeBackend::isolatedCompatDataPath() {
     return dataDir;
 }
 
+QString ProtonBridgeBackend::isolatedCompatDataPath(const ProtonRuntime &rt) {
+    const QString base = isolatedCompatDataPath();
+    const QString l = rt.name.toLower();
+    QString family = QStringLiteral("proton");
+    if (l.contains(QStringLiteral("ge-proton")) || l.contains(QStringLiteral("proton-ge"))) {
+        family = QStringLiteral("ge");
+    } else if (l.contains(QStringLiteral("dwproton")) || l.contains(QStringLiteral("dw-proton"))) {
+        family = QStringLiteral("dw");
+    } else if (l.contains(QStringLiteral("cachyos"))) {
+        family = QStringLiteral("cachyos");
+    } else if (l.contains(QStringLiteral("experimental"))) {
+        family = QStringLiteral("exp");
+    } else if (l.contains(QStringLiteral("hotfix"))) {
+        family = QStringLiteral("hotfix");
+    }
+    const QString slug = (rt.majorVersion > 0)
+        ? QStringLiteral("%1-v%2").arg(family).arg(rt.majorVersion)
+        : family;
+    const QString subDir = base + QLatin1Char('/') + slug;
+    QDir().mkpath(subDir);
+    ::chmod(subDir.toUtf8().constData(), 0700);
+    return subDir;
+}
+
+bool ProtonBridgeBackend::sceneContainsVideoTexture(const QString &wallpaperDir) {
+    if (wallpaperDir.isEmpty()) {
+        return false;
+    }
+    auto inspectTexHeader = [](const QByteArray &hdr) -> bool {
+        if (hdr.size() < 26) {
+            return false;
+        }
+        if (hdr.contains("ftyp")) {
+            return true;
+        }
+        if (hdr.startsWith("TEXV")) {
+            // Layout: "TEXV0005\0" (9) + "TEXI0001\0" (9) + uint32 format (4) + uint32 flags (4)
+            const uint32_t flags = static_cast<uint8_t>(hdr[22])
+                                 | (static_cast<uint32_t>(static_cast<uint8_t>(hdr[23])) << 8)
+                                 | (static_cast<uint32_t>(static_cast<uint8_t>(hdr[24])) << 16)
+                                 | (static_cast<uint32_t>(static_cast<uint8_t>(hdr[25])) << 24);
+            if ((flags & 0x20u) != 0) { // TEX_FLAG_IS_VIDEO_TEXTURE
+                return true;
+            }
+        }
+        return false;
+    };
+
+    auto readU32 = [](QFile &f, uint32_t &out) -> bool {
+        unsigned char b[4];
+        if (f.read(reinterpret_cast<char *>(b), 4) != 4) {
+            return false;
+        }
+        out = static_cast<uint32_t>(b[0])
+            | (static_cast<uint32_t>(b[1]) << 8)
+            | (static_cast<uint32_t>(b[2]) << 16)
+            | (static_cast<uint32_t>(b[3]) << 24);
+        return true;
+    };
+
+    const QString pkgPath = wallpaperDir + QStringLiteral("/scene.pkg");
+    QFile pkg(pkgPath);
+    if (pkg.open(QIODevice::ReadOnly)) {
+        uint32_t vlen = 0, count = 0;
+        if (readU32(pkg, vlen) && vlen <= 64 && pkg.seek(4 + vlen) && readU32(pkg, count) && count <= 100000) {
+            struct PkgEntry {
+                QString name;
+                uint32_t offset = 0;
+                uint32_t size = 0;
+            };
+            QVector<PkgEntry> texEntries;
+            bool ok = true;
+            for (uint32_t i = 0; i < count; ++i) {
+                uint32_t nlen = 0;
+                if (!readU32(pkg, nlen) || nlen > 4096) {
+                    ok = false;
+                    break;
+                }
+                const QByteArray rawName = pkg.read(nlen);
+                uint32_t off = 0, sz = 0;
+                if (rawName.size() != static_cast<int>(nlen) || !readU32(pkg, off) || !readU32(pkg, sz)) {
+                    ok = false;
+                    break;
+                }
+                const QString name = QString::fromUtf8(rawName);
+                const QString lower = name.toLower();
+                if (lower.endsWith(QStringLiteral(".mp4")) || lower.endsWith(QStringLiteral(".webm"))) {
+                    return true;
+                }
+                if (lower.endsWith(QStringLiteral(".tex")) && sz >= 64) {
+                    texEntries.append({name, off, sz});
+                }
+            }
+            if (ok) {
+                const qint64 dataStart = pkg.pos();
+                for (const auto &e : texEntries) {
+                    if (pkg.seek(dataStart + static_cast<qint64>(e.offset))) {
+                        const QByteArray hdr = pkg.read(qMin<qint64>(e.size, 160));
+                        if (inspectTexHeader(hdr)) {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Also check unpacked materials/*.tex or loose video files
+    QDir matDir(wallpaperDir + QStringLiteral("/materials"));
+    if (matDir.exists()) {
+        const QFileInfoList files = matDir.entryInfoList(
+            {QStringLiteral("*.tex"), QStringLiteral("*.mp4"), QStringLiteral("*.webm")},
+            QDir::Files);
+        for (const QFileInfo &fi : files) {
+            const QString ext = fi.suffix().toLower();
+            if (ext == QLatin1String("mp4") || ext == QLatin1String("webm")) {
+                return true;
+            }
+            QFile tf(fi.absoluteFilePath());
+            if (tf.open(QIODevice::ReadOnly) && inspectTexHeader(tf.read(160))) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 void ProtonBridgeBackend::cleanupIsolatedPrefix(const EnvironmentStatus &env, const QString &preferredProton) {
     const QString compatDir = isolatedCompatDataPath();
     const QString pfxDir = compatDir + QStringLiteral("/pfx");
 
-    // 1) Ask wineserver for our isolated prefix to shut down cleanly first
+    // 1) Ask wineserver for our isolated prefixes (legacy + per-runtime subdirs) to shut down cleanly first
     QString wineserverBin;
     for (const ProtonRuntime &rt : env.protonRuntimes) {
         if (!preferredProton.isEmpty() &&
@@ -316,22 +443,36 @@ void ProtonBridgeBackend::cleanupIsolatedPrefix(const EnvironmentStatus &env, co
         }
     }
     if (!wineserverBin.isEmpty()) {
-        QProcess wsProc;
-        QProcessEnvironment wsEnv = cleanHostEnvironment();
-        wsEnv.insert(QStringLiteral("WINEPREFIX"), pfxDir);
-        wsProc.setProcessEnvironment(wsEnv);
-        wsProc.start(wineserverBin, {QStringLiteral("-k")});
-        if (!wsProc.waitForFinished(1200)) {
-            wsProc.kill();
-            wsProc.waitForFinished(300);
+        QStringList pfxTargets;
+        if (QDir(pfxDir).exists()) {
+            pfxTargets.append(pfxDir);
+        }
+        QDir baseDir(compatDir);
+        const QFileInfoList subdirs = baseDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
+        for (const QFileInfo &sub : subdirs) {
+            const QString subPfx = sub.absoluteFilePath() + QStringLiteral("/pfx");
+            if (QDir(subPfx).exists()) {
+                pfxTargets.append(subPfx);
+            }
+        }
+        for (const QString &targetPfx : pfxTargets) {
+            QProcess wsProc;
+            QProcessEnvironment wsEnv = cleanHostEnvironment();
+            wsEnv.insert(QStringLiteral("WINEPREFIX"), targetPfx);
+            wsProc.setProcessEnvironment(wsEnv);
+            wsProc.start(wineserverBin, {QStringLiteral("-k")});
+            if (!wsProc.waitForFinished(800)) {
+                wsProc.kill();
+                wsProc.waitForFinished(200);
+            }
         }
     }
 
     // 2) Surgically terminate any lingering bwrap/proton/wineserver/wallpaper64 processes
-    //    that belong EXCLUSIVELY to Wayloom's isolated prefix (never touching Steam's own WE).
+    //    that belong EXCLUSIVELY to Wayloom's isolated prefix tree (never touching Steam's own WE).
     const pid_t selfPid = ::getpid();
     const QByteArray compatMarker = QByteArray("STEAM_COMPAT_DATA_PATH=") + compatDir.toUtf8();
-    const QByteArray pfxMarker = QByteArray("WINEPREFIX=") + pfxDir.toUtf8();
+    const QByteArray pfxMarker = QByteArray("WINEPREFIX=") + compatDir.toUtf8();
 
     auto findStalePids = [&]() {
         QVector<pid_t> pids;
@@ -387,6 +528,7 @@ ProtonBridgeBackend::ProtonBridgeBackend(const EnvironmentStatus &env,
     , m_captureTimer(new QTimer(this))
     , m_displayPollTimer(new QTimer(this))
     , m_frameWatchdogTimer(new QTimer(this))
+    , m_crashWatchTimer(new QTimer(this))
     , m_propsFlushTimer(new QTimer(this)) {
     qRegisterMetaType<wayloom::CapturedFrame>("wayloom::CapturedFrame");
 
@@ -402,6 +544,8 @@ ProtonBridgeBackend::ProtonBridgeBackend(const EnvironmentStatus &env,
     connect(m_displayPollTimer, &QTimer::timeout, this, &ProtonBridgeBackend::onDetectDisplayTick);
     m_frameWatchdogTimer->setSingleShot(true);
     connect(m_frameWatchdogTimer, &QTimer::timeout, this, &ProtonBridgeBackend::onFrameWatchdog);
+    m_crashWatchTimer->setInterval(1500);
+    connect(m_crashWatchTimer, &QTimer::timeout, this, &ProtonBridgeBackend::onCrashWatchTick);
     m_propsFlushTimer->setSingleShot(true);
     m_propsFlushTimer->setInterval(140);
     connect(m_propsFlushTimer, &QTimer::timeout, this, &ProtonBridgeBackend::flushPendingProperties);
@@ -435,15 +579,43 @@ ProtonBridgeBackend::~ProtonBridgeBackend() {
 }
 
 ProtonRuntime ProtonBridgeBackend::selectProtonRuntime() const {
-    if (!m_preferredProton.isEmpty()) {
+    const QString target = !m_forcedRuntimeScript.isEmpty() ? m_forcedRuntimeScript : m_preferredProton;
+    if (!target.isEmpty()) {
         for (const ProtonRuntime &rt : m_env.protonRuntimes) {
-            if (rt.protonScript == m_preferredProton || rt.dirPath == m_preferredProton || rt.name == m_preferredProton) {
+            if (rt.protonScript == target || rt.dirPath == target || rt.name == target) {
                 return rt;
             }
         }
     }
     if (!m_env.protonRuntimes.isEmpty()) {
         return m_env.protonRuntimes.first();
+    }
+    return {};
+}
+
+QSet<QString> ProtonBridgeBackend::listCrashDumps(const QString &weDir) const {
+    QSet<QString> dumps;
+    if (weDir.isEmpty()) {
+        return dumps;
+    }
+    QDir d(weDir);
+    const QStringList entries = d.entryList({QStringLiteral("wallpaper64_*.mdmp"), QStringLiteral("wallpaper32_*.mdmp")},
+                                            QDir::Files);
+    for (const QString &e : entries) {
+        dumps.insert(e);
+    }
+    return dumps;
+}
+
+QString ProtonBridgeBackend::findNewCrashDump() const {
+    if (m_activeWeDir.isEmpty()) {
+        return {};
+    }
+    const QSet<QString> now = listCrashDumps(m_activeWeDir);
+    for (const QString &e : now) {
+        if (!m_mdmpSnapshot.contains(e)) {
+            return e;
+        }
     }
     return {};
 }
@@ -590,6 +762,45 @@ void ProtonBridgeBackend::onProcessOutput() {
 
 bool ProtonBridgeBackend::start(const WallpaperItem &item, const QSize &targetSize) {
     stop();
+    m_currentItem = item;
+    m_targetSize = targetSize.isValid() ? targetSize : QSize(1920, 1080);
+    m_forcedRuntimeScript.clear();
+    m_disableWineDmo = false;
+    m_fallbackStage = 0;
+
+    // Reset base playback properties for the new wallpaper
+    m_flatProps = QJsonObject();
+    m_flatProps.insert(QStringLiteral("volume"), m_volume);
+    m_flatProps.insert(QStringLiteral("rate"), qRound(m_playbackSpeed * 100.0));
+
+    // Proactive crash prevention for Scene wallpapers with embedded MP4 video textures:
+    // Wine 11+ (Proton 11, Experimental 11, GE-Proton11, DW-Proton 11) hits an upstream
+    // Media Foundation 0xC0000005 crash in wallpaper64.exe (+0xF169D) when opening video-texture
+    // IMFMediaSource wrappers. If a Wine 10/9 runtime (ideally GE-Proton10-xx) is installed,
+    // route directly to it with its own isolated compat prefix so video textures render at 60 FPS
+    // with zero crash delay. Otherwise, fall back to winedmo=d safe mode so it never crashes.
+    const ProtonRuntime initialRt = selectProtonRuntime();
+    if (initialRt.majorVersion >= 11 && sceneContainsVideoTexture(item.dirPath)) {
+        const ProtonRuntime safeRt = ProtonFinder::findBestVideoTextureSafeRuntime(m_env.protonRuntimes);
+        if (!safeRt.protonScript.isEmpty()) {
+            m_forcedRuntimeScript = safeRt.protonScript;
+            m_fallbackStage = 1;
+            Q_EMIT statusMessage(
+                QStringLiteral("Video dokulu sahne algılandı — uyumlu %1 kullanılıyor (Wine 11 çökme koruması)")
+                    .arg(safeRt.name));
+        } else {
+            m_disableWineDmo = true;
+            m_fallbackStage = 2;
+            Q_EMIT statusMessage(
+                QStringLiteral("Video dokulu sahne güvenli modda açılıyor (tam video için GE-Proton 10 önerilir)"));
+        }
+    }
+
+    return launchWithCurrentStrategy(false);
+}
+
+bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
+    stopBridgeRuntimeOnly();
     m_stopping = false;
 
     const ProtonRuntime rt = selectProtonRuntime();
@@ -600,24 +811,39 @@ bool ProtonBridgeBackend::start(const WallpaperItem &item, const QSize &targetSi
         return false;
     }
 
-    // Ensure no orphaned wineserver/pressure-vessel from a previous session blocks our isolated prefix
-    cleanupIsolatedPrefix(m_env, m_preferredProton);
+    m_activeRuntime = rt;
 
-    const QString compatDir = isolatedCompatDataPath();
+    // Ensure no orphaned wineserver/pressure-vessel from a previous session blocks our isolated prefix
+    cleanupIsolatedPrefix(m_env, rt.protonScript);
+
+    const QString compatDir = isolatedCompatDataPath(rt);
     const QString weDir = QFileInfo(m_env.wallpaperEngineExe).absolutePath();
+    m_activeWeDir = weDir;
+    m_mdmpSnapshot = listCrashDumps(weDir);
     QFile::remove(m_displayHandshakeFile);
     QFile::remove(m_cmdQueueFile);
     QFile::remove(m_propsTempFile);
 
     {
         QFile f(logFilePath());
-        if (f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+        const QIODevice::OpenMode mode = appendLogFile
+            ? (QIODevice::WriteOnly | QIODevice::Append | QIODevice::Text)
+            : (QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text);
+        if (f.open(mode)) {
             QTextStream ts(&f);
-            ts << "=== Wayloom Proton Bridge Log (" << QDateTime::currentDateTime().toString(Qt::ISODate) << ") ===\n";
-            ts << "Wallpaper : " << item.title << "\n";
-            ts << "Proton    : " << rt.name << " (SLR=" << (rt.requiresSlr ? "yes" : "no") << ")\n";
+            ts << "\n=== Wayloom Proton Bridge Log (" << QDateTime::currentDateTime().toString(Qt::ISODate) << ") ===\n";
+            ts << "Wallpaper : " << m_currentItem.title << "\n";
+            ts << "Proton    : " << rt.name << " (major=" << rt.majorVersion
+               << ", codecs=" << (rt.hasFullMediaCodecs ? "full" : "stock")
+               << ", SLR=" << (rt.requiresSlr ? "yes" : "no") << ")\n";
+            if (!m_forcedRuntimeScript.isEmpty()) {
+                ts << "Strategy  : Auto-selected compatible runtime for embedded video-texture scene\n";
+            }
+            if (m_disableWineDmo) {
+                ts << "SafeMode  : WINEDLLOVERRIDES+=winedmo=d (Wine 11 crash guard)\n";
+            }
             ts << "GPU PCI   : " << (m_preferredGpuPciId.isEmpty() ? QStringLiteral("(default/auto)") : m_preferredGpuPciId) << "\n";
-            ts << "CompatDir : " << compatDir << " (isolated)\n";
+            ts << "CompatDir : " << compatDir << " (isolated per Proton major)\n";
             ts << "umu-run   : " << (m_env.umuRunPath.isEmpty() ? "missing" : m_env.umuRunPath) << "\n";
             ts << "Gamescope : " << (m_useHeadlessGamescope && !m_env.gamescopePath.isEmpty() ? "headless + PipeWire" : "disabled") << "\n\n";
         }
@@ -628,12 +854,13 @@ bool ProtonBridgeBackend::start(const WallpaperItem &item, const QSize &targetSi
     m_receivedFrames = 0;
     m_visibleFrames = 0;
 
-    m_targetSize = targetSize.isValid() ? targetSize : QSize(1920, 1080);
-    const QString linuxTarget = !item.projectJsonPath.isEmpty() ? item.projectJsonPath : item.filePath;
+    const QString linuxTarget = !m_currentItem.projectJsonPath.isEmpty()
+        ? m_currentItem.projectJsonPath
+        : m_currentItem.filePath;
     m_currentTargetFile = ProtonFinder::toWinePath(linuxTarget);
 
     m_canvas->setOverlayMessage(QStringLiteral("Proton Köprüsü başlatılıyor: \"%1\"\n(%2 • İlk açılışta 10-20 sn sürebilir)")
-                                    .arg(item.title, rt.name));
+                                    .arg(m_currentItem.title, rt.name));
 
     QProcessEnvironment procEnv = cleanHostEnvironment();
     procEnv.insert(QStringLiteral("STEAM_COMPAT_CLIENT_INSTALL_PATH"), m_env.steamRoot);
@@ -646,6 +873,13 @@ bool ProtonBridgeBackend::start(const WallpaperItem &item, const QSize &targetSi
     procEnv.insert(QStringLiteral("WINEPREFIX"), compatDir + QStringLiteral("/pfx"));
     procEnv.insert(QStringLiteral("WINEFSYNC"), QStringLiteral("1"));
     procEnv.insert(QStringLiteral("PROTON_NO_XIM"), QStringLiteral("1"));
+    if (m_disableWineDmo) {
+        const QString existing = procEnv.value(QStringLiteral("WINEDLLOVERRIDES"));
+        const QString merged = existing.isEmpty()
+            ? QStringLiteral("winedmo=d")
+            : (existing + QStringLiteral(";winedmo=d"));
+        procEnv.insert(QStringLiteral("WINEDLLOVERRIDES"), merged);
+    }
     procEnv.insert(QStringLiteral("WE_DIR"), weDir);
     procEnv.insert(QStringLiteral("WE_EXE"), m_env.wallpaperEngineExe);
     procEnv.insert(QStringLiteral("WE_TARGET"), m_currentTargetFile);
@@ -784,11 +1018,9 @@ bool ProtonBridgeBackend::start(const WallpaperItem &item, const QSize &targetSi
     m_pollAttempts = 0;
     m_displayPollTimer->start(500);
     m_frameWatchdogTimer->start(45000);
+    m_crashWatchTimer->start();
 
-    // Queue initial volume & playback speed (and any pre-set properties) once started
-    m_flatProps = QJsonObject();
-    m_flatProps.insert(QStringLiteral("volume"), m_volume);
-    m_flatProps.insert(QStringLiteral("rate"), qRound(m_playbackSpeed * 100.0));
+    // Queue volume, playback speed, and any saved custom properties once started
     schedulePropertiesFlush();
     return true;
 }
@@ -813,6 +1045,67 @@ void ProtonBridgeBackend::onFrameWatchdog() {
     Q_EMIT statusMessage(QStringLiteral("Proton Köprüsü uyarısı: Görüntü alınamadı — Ayarlar > Loglar sekmesine bakın."));
 }
 
+void ProtonBridgeBackend::onCrashWatchTick() {
+    if (m_stopping || !m_bridgeProcess) {
+        return;
+    }
+    const QString newDump = findNewCrashDump();
+    if (newDump.isEmpty()) {
+        return;
+    }
+    m_mdmpSnapshot.insert(newDump);
+    m_crashWatchTimer->stop();
+    appendLog(QStringLiteral("[Wayloom] Detected wallpaper64.exe crash dump (%1) under %2!")
+                  .arg(newDump, m_activeRuntime.name), false);
+
+    // Stage 1 fallback: switch to a video-texture-safe Wine <= 10 runtime (ideally GE-Proton 10)
+    if (m_fallbackStage < 1) {
+        const ProtonRuntime safeRt = ProtonFinder::findBestVideoTextureSafeRuntime(m_env.protonRuntimes);
+        if (!safeRt.protonScript.isEmpty() && safeRt.protonScript != m_activeRuntime.protonScript) {
+            m_fallbackStage = 1;
+            m_forcedRuntimeScript = safeRt.protonScript;
+            m_disableWineDmo = false;
+            appendLog(QStringLiteral("[Wayloom] Auto-recovering crash using compatible Proton: %1").arg(safeRt.name), false);
+            m_canvas->setOverlayMessage(
+                QStringLiteral("Wallpaper Engine çöktü — uyumlu %1 ile otomatik yeniden başlatılıyor...").arg(safeRt.name));
+            Q_EMIT statusMessage(
+                QStringLiteral("Sahne çöktü — %1 ile otomatik yeniden başlatılıyor...").arg(safeRt.name));
+            QTimer::singleShot(0, this, [this]() {
+                if (!m_stopping) {
+                    launchWithCurrentStrategy(true);
+                }
+            });
+            return;
+        }
+    }
+
+    // Stage 2 fallback: disable Wine's experimental winedmo.dll to prevent 0xC0000005 crash
+    if (m_fallbackStage < 2 && !m_disableWineDmo) {
+        m_fallbackStage = 2;
+        m_disableWineDmo = true;
+        appendLog(QStringLiteral("[Wayloom] Auto-recovering crash using safe media mode (WINEDLLOVERRIDES=winedmo=d)"), false);
+        m_canvas->setOverlayMessage(
+            QStringLiteral("Wallpaper Engine çöktü — güvenli medya modu (winedmo=d) ile yeniden başlatılıyor...\n"
+                           "Tam video dokuları için GE-Proton 10 kurmanız önerilir."));
+        Q_EMIT statusMessage(QStringLiteral("Sahne çöktü — güvenli medya modu ile yeniden başlatılıyor..."));
+        QTimer::singleShot(0, this, [this]() {
+            if (!m_stopping) {
+                launchWithCurrentStrategy();
+            }
+        });
+        return;
+    }
+
+    // All fallbacks exhausted — stop the crashed white popup and report cleanly
+    stopBridgeRuntimeOnly();
+    const QString err = QStringLiteral(
+        "Wallpaper Engine sahnesi beklenmedik şekilde çöktü (%1).\n"
+        "Video dokulu sahneler için Ayarlar > Proton & Motor sekmesinden GE-Proton 10 seçmeniz önerilir.")
+        .arg(newDump);
+    m_canvas->setOverlayMessage(err);
+    Q_EMIT errorOccurred(QStringLiteral("Wallpaper Engine sahnesi çöktü (%1)").arg(newDump));
+}
+
 void ProtonBridgeBackend::handleCapturedFrame(const CapturedFrame &frame) {
     if (m_paused || !frame.valid()) {
         return;
@@ -822,6 +1115,7 @@ void ProtonBridgeBackend::handleCapturedFrame(const CapturedFrame &frame) {
     const int totalPixels = frame.width * frame.height;
     int sampled = 0;
     int nonBlack = 0;
+    int nearWhite = 0;
     const int step = qMax(1, totalPixels / 2000);
     for (int i = 0; i < totalPixels; i += step) {
         ++sampled;
@@ -829,8 +1123,19 @@ void ProtonBridgeBackend::handleCapturedFrame(const CapturedFrame &frame) {
         if (px[o] > 8 || px[o + 1] > 8 || px[o + 2] > 8) {
             ++nonBlack;
         }
+        if (px[o] > 235 && px[o + 1] > 235 && px[o + 2] > 235) {
+            ++nearWhite;
+        }
     }
     const double pct = sampled > 0 ? (100.0 * nonBlack / sampled) : 0.0;
+    const double whitePct = sampled > 0 ? (100.0 * nearWhite / sampled) : 0.0;
+
+    // If Wallpaper Engine popped up its mostly-white crash dialog and produced a new .mdmp,
+    // immediately trigger crash recovery instead of displaying/accepting the crash dialog.
+    if (whitePct > 90.0 && !findNewCrashDump().isEmpty()) {
+        onCrashWatchTick();
+        return;
+    }
 
     ++m_receivedFrames;
     if (m_receivedFrames == 1) {
@@ -991,11 +1296,11 @@ void ProtonBridgeBackend::sendControlCommand(const QStringList &weArgs) {
     queueBatLines({cmdLine});
 }
 
-void ProtonBridgeBackend::stop() {
-    m_stopping = true;
+void ProtonBridgeBackend::stopBridgeRuntimeOnly() {
     m_captureTimer->stop();
     m_displayPollTimer->stop();
     m_frameWatchdogTimer->stop();
+    m_crashWatchTimer->stop();
     m_propsFlushTimer->stop();
     m_pwCapturer.stop();
     m_x11Capturer.disconnect();
@@ -1007,6 +1312,7 @@ void ProtonBridgeBackend::stop() {
 
     const bool hadBridge = (m_bridgeProcess != nullptr);
     if (m_bridgeProcess) {
+        m_bridgeProcess->disconnect(this);
         const qint64 pid = m_bridgeProcess->processId();
         if (m_bridgeProcess->state() != QProcess::NotRunning) {
             if (pid > 0) {
@@ -1025,10 +1331,15 @@ void ProtonBridgeBackend::stop() {
         m_bridgeProcess = nullptr;
     }
     if (hadBridge) {
-        cleanupIsolatedPrefix(m_env, m_preferredProton);
+        cleanupIsolatedPrefix(m_env, m_activeRuntime.protonScript.isEmpty() ? m_preferredProton : m_activeRuntime.protonScript);
     }
     m_activeDisplay.clear();
     m_pipewireNodeId = 0;
+}
+
+void ProtonBridgeBackend::stop() {
+    m_stopping = true;
+    stopBridgeRuntimeOnly();
 }
 
 void ProtonBridgeBackend::setPaused(bool paused) {

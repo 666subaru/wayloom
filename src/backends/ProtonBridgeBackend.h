@@ -95,7 +95,9 @@ public:
     static QString logFilePath();
     static QString appLogFilePath();
     static QString isolatedCompatDataPath();
+    static QString isolatedCompatDataPath(const ProtonRuntime &rt);
     static void cleanupIsolatedPrefix(const EnvironmentStatus &env, const QString &preferredProton = {});
+    static bool sceneContainsVideoTexture(const QString &wallpaperDir);
 
 Q_SIGNALS:
     void frameCaptured(int width, int height, double nonBlackPercent);
@@ -106,9 +108,14 @@ private Q_SLOTS:
     void onProcessOutput();
     void onPipeWireFrame(const wayloom::CapturedFrame &frame);
     void onFrameWatchdog();
+    void onCrashWatchTick();
     void flushPendingProperties();
 
 private:
+    bool launchWithCurrentStrategy(bool appendLogFile = false);
+    void stopBridgeRuntimeOnly();
+    QSet<QString> listCrashDumps(const QString &weDir) const;
+    QString findNewCrashDump() const;
     ProtonRuntime selectProtonRuntime() const;
     QSet<QString> listX11Displays() const;
     quint32 queryGamescopePipeWireNode() const;
@@ -139,7 +146,16 @@ private:
     QTimer *m_captureTimer = nullptr;
     QTimer *m_displayPollTimer = nullptr;
     QTimer *m_frameWatchdogTimer = nullptr;
+    QTimer *m_crashWatchTimer = nullptr;
     QTimer *m_propsFlushTimer = nullptr;
+
+    WallpaperItem m_currentItem;
+    ProtonRuntime m_activeRuntime;
+    QString m_activeWeDir;
+    QSet<QString> m_mdmpSnapshot;
+    QString m_forcedRuntimeScript;
+    bool m_disableWineDmo = false;
+    int m_fallbackStage = 0;
 
     QSet<QString> m_displaysBeforeLaunch;
     QString m_displayHandshakeFile;

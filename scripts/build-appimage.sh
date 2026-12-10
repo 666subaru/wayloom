@@ -4,10 +4,10 @@ set -euo pipefail
 # Build a portable x86_64 AppImage for Wayloom using linuxdeploy + linuxdeploy-plugin-qt.
 # Expected environment:
 #   QT_ROOT_DIR (optional): path to Qt6 root (e.g. /opt/Qt/6.8.3/gcc_64)
-#   VERSION     (optional): release version string (default: 0.3.2)
+#   VERSION     (optional): release version string (default: 0.3.3)
 
 PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-VERSION="${VERSION:-0.3.2}"
+VERSION="${VERSION:-0.3.3}"
 BUILD_DIR="${BUILD_DIR:-$PROJECT_DIR/build-appimage}"
 APPDIR="${APPDIR:-$PROJECT_DIR/AppDir}"
 TOOLS_DIR="${TOOLS_DIR:-$PROJECT_DIR/.appimage-tools}"
