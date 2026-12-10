@@ -7,9 +7,11 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QLineEdit>
+#include <QProgressBar>
 #include <QPushButton>
 #include <QScrollArea>
 #include <QSet>
+#include <QStackedWidget>
 #include <QVariantAnimation>
 #include <QVector>
 #include <QWidget>
@@ -81,6 +83,7 @@ private Q_SLOTS:
 private:
     void rebuildGrid();
     void updateDetailPane(const WorkshopRemoteItem &item);
+    void setLoadingState(bool loading, const QString &message = {}, bool showRetry = false);
 
     WorkshopApiClient *m_api = nullptr;
     QSet<QString> m_installedIds;
@@ -92,6 +95,7 @@ private:
     int m_totalCount = 0;
     int m_lastViewportW = -1;
     bool m_loaded = false;
+    bool m_loading = false;
     QTimer *m_resizeTimer = nullptr;
 
     // Top Filter Bar
@@ -102,12 +106,16 @@ private:
     QComboBox *m_categoryCombo = nullptr;
     QComboBox *m_ageCombo = nullptr;
     QComboBox *m_resCombo = nullptr;
+    QProgressBar *m_loadingBar = nullptr;
 
-    // Center Grid & Pagination
+    // Center Stack (Status/Loading/Error vs Grid) & Pagination
+    QStackedWidget *m_centerStack = nullptr;
+    QWidget *m_statusPage = nullptr;
+    QLabel *m_statusLabel = nullptr;
+    QPushButton *m_retryBtn = nullptr;
     QScrollArea *m_gridScroll = nullptr;
     QWidget *m_gridContainer = nullptr;
     QGridLayout *m_gridLayout = nullptr;
-    QLabel *m_statusLabel = nullptr;
     QWidget *m_paginationBar = nullptr;
     QHBoxLayout *m_paginationLayout = nullptr;
 

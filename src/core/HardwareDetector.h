@@ -6,9 +6,10 @@
 namespace wayloom {
 
 struct GpuInfo {
-    QString name;
-    QString vendor; // "Intel", "AMD", "NVIDIA", "Unknown"
-    QString pciId;  // e.g. "8086:9a49"
+    QString name;        // Raw lspci description
+    QString displayName; // Clean human-friendly GPU model name (without raw PCI IDs)
+    QString vendor;      // "Intel", "AMD", "NVIDIA", "Unknown"
+    QString pciId;       // e.g. "8086:9a49"
     bool discrete = false;
 };
 

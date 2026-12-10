@@ -24,6 +24,7 @@
 #include <QPixmap>
 #include <QScreen>
 #include <QSurfaceFormat>
+#include <QTabWidget>
 #include <QTextStream>
 #include <QTimer>
 #include <clocale>
@@ -94,7 +95,7 @@ int main(int argc, char *argv[]) {
 
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("Wayloom"));
-    app.setApplicationVersion(QStringLiteral("0.3.6"));
+    app.setApplicationVersion(QStringLiteral("0.4.0"));
     app.setOrganizationName(QStringLiteral("Wayloom"));
     app.setWindowIcon(QIcon(QStringLiteral(":/icons/wayloom.png")));
     app.setQuitOnLastWindowClosed(false);
@@ -428,7 +429,38 @@ int main(int argc, char *argv[]) {
             if (!targetId.isEmpty()) {
                 mainWindow.selectWallpaperById(targetId);
             }
-            QTimer::singleShot(300, &mainWindow, [&, outDir]() {
+            const QString targetTab = qEnvironmentVariable("WAYLOOM_SELFTEST_TAB");
+            if (targetTab == QLatin1String("workshop")) {
+                mainWindow.openWorkshopTab();
+            } else if (targetTab == QLatin1String("favorites")) {
+                mainWindow.openFavoritesTab();
+            } else if (targetTab == QLatin1String("settings")) {
+                auto *dlg = new wayloom::SettingsDialog(&manager, &mainWindow);
+                dlg->setAttribute(Qt::WA_DeleteOnClose);
+                dlg->show();
+                QTimer::singleShot(350, dlg, [dlg, &manager, &app, outDir]() {
+                    dlg->grab().save(outDir + QStringLiteral("/04_settings_perf.png"));
+                    if (auto *tw = dlg->findChild<QTabWidget *>()) {
+                        tw->setCurrentIndex(2);
+                        QTimer::singleShot(150, dlg, [dlg, tw, &manager, &app, outDir]() {
+                            dlg->grab().save(outDir + QStringLiteral("/05_settings_proton.png"));
+                            tw->setCurrentIndex(3);
+                            QTimer::singleShot(150, dlg, [dlg, &manager, &app, outDir]() {
+                                dlg->grab().save(outDir + QStringLiteral("/06_settings_logs.png"));
+                                dlg->close();
+                                manager.stopAll();
+                                app.quit();
+                            });
+                        });
+                    } else {
+                        dlg->close();
+                        manager.stopAll();
+                        app.quit();
+                    }
+                });
+                return;
+            }
+            QTimer::singleShot(targetTab == QLatin1String("workshop") ? 2200 : 350, &mainWindow, [&, outDir]() {
                 if (qEnvironmentVariableIntValue("WAYLOOM_SELFTEST_SCROLL") > 0) {
                     mainWindow.scrollInspectorToBottom();
                 }

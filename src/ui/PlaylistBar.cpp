@@ -1,6 +1,7 @@
 #include "PlaylistBar.h"
 
 #include "core/I18n.h"
+#include "ui/UiIcons.h"
 
 #include <QCheckBox>
 #include <QDialog>
@@ -20,28 +21,53 @@ PlaylistBar::PlaylistBar(WallpaperManager *manager, QWidget *parent)
     : QFrame(parent)
     , m_manager(manager) {
     setObjectName(QStringLiteral("PlaylistBar"));
-    setFixedHeight(68);
+    setFixedHeight(64);
     setStyleSheet(QStringLiteral(
-        "#PlaylistBar { background:#141921; border-top:1px solid #263140; }"
+        "#PlaylistBar { background:#181a1f; border-top:1px solid #282c34; }"
     ));
 
     auto *root = new QHBoxLayout(this);
     root->setContentsMargins(12, 6, 12, 6);
-    root->setSpacing(8);
+    root->setSpacing(6);
 
     m_titleLabel = new QLabel(this);
-    m_titleLabel->setStyleSheet(QStringLiteral("font-size:13px; font-weight:700; color:#d8e4f0; padding-right:4px;"));
+    m_titleLabel->setStyleSheet(QStringLiteral("font-size:12px; font-weight:700; color:#cfd5df; padding-right:4px;"));
 
+    const QColor ghostInk(0xc8, 0xd0, 0xdc);
     m_playBtn = new QPushButton(this);
     m_playBtn->setObjectName(QStringLiteral("PrimaryBtn"));
-    m_nextBtn = new QPushButton(QStringLiteral("⏭"), this);
-    m_nextBtn->setFixedWidth(34);
-    m_nextBtn->setToolTip(QStringLiteral("Sonraki duvar kağıdı"));
+    m_playBtn->setIconSize(QSize(14, 14));
+
+    m_nextBtn = new QPushButton(this);
+    m_nextBtn->setObjectName(QStringLiteral("GhostBtn"));
+    m_nextBtn->setFixedWidth(32);
+    m_nextBtn->setIcon(UiIcons::icon(UiIcons::Name::SkipNext, ghostInk, 15));
+    m_nextBtn->setIconSize(QSize(15, 15));
+
     m_addBtn = new QPushButton(this);
+    m_addBtn->setObjectName(QStringLiteral("GhostBtn"));
+    m_addBtn->setIcon(UiIcons::icon(UiIcons::Name::Plus, ghostInk, 14));
+    m_addBtn->setIconSize(QSize(14, 14));
+
     m_configBtn = new QPushButton(this);
+    m_configBtn->setObjectName(QStringLiteral("GhostBtn"));
+    m_configBtn->setIcon(UiIcons::icon(UiIcons::Name::Tune, ghostInk, 14));
+    m_configBtn->setIconSize(QSize(14, 14));
+
     m_saveBtn = new QPushButton(this);
+    m_saveBtn->setObjectName(QStringLiteral("GhostBtn"));
+    m_saveBtn->setIcon(UiIcons::icon(UiIcons::Name::Save, ghostInk, 14));
+    m_saveBtn->setIconSize(QSize(14, 14));
+
     m_loadBtn = new QPushButton(this);
+    m_loadBtn->setObjectName(QStringLiteral("GhostBtn"));
+    m_loadBtn->setIcon(UiIcons::icon(UiIcons::Name::Upload, ghostInk, 14));
+    m_loadBtn->setIconSize(QSize(14, 14));
+
     m_clearBtn = new QPushButton(this);
+    m_clearBtn->setObjectName(QStringLiteral("GhostBtn"));
+    m_clearBtn->setIcon(UiIcons::icon(UiIcons::Name::Trash, ghostInk, 14));
+    m_clearBtn->setIconSize(QSize(14, 14));
 
     connect(m_playBtn, &QPushButton::clicked, this, &PlaylistBar::onTogglePlay);
     connect(m_nextBtn, &QPushButton::clicked, m_manager, &WallpaperManager::nextPlaylistItem);
@@ -55,13 +81,13 @@ PlaylistBar::PlaylistBar(WallpaperManager *manager, QWidget *parent)
     scroll->setWidgetResizable(true);
     scroll->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-    scroll->setFixedHeight(54);
-    scroll->setStyleSheet(QStringLiteral("background:#0f131a; border:1px solid #232d3b; border-radius:4px;"));
+    scroll->setFixedHeight(50);
+    scroll->setStyleSheet(QStringLiteral("background:#121316; border:1px solid #242830; border-radius:6px;"));
 
     m_thumbsContainer = new QWidget(scroll);
     m_thumbsContainer->setStyleSheet(QStringLiteral("background:transparent;"));
     m_thumbsLayout = new QHBoxLayout(m_thumbsContainer);
-    m_thumbsLayout->setContentsMargins(4, 3, 4, 3);
+    m_thumbsLayout->setContentsMargins(5, 3, 5, 3);
     m_thumbsLayout->setSpacing(5);
     m_thumbsLayout->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     scroll->setWidget(m_thumbsContainer);
@@ -78,6 +104,7 @@ PlaylistBar::PlaylistBar(WallpaperManager *manager, QWidget *parent)
 
     connect(m_manager, &WallpaperManager::playlistStateChanged, this, [this](bool running, int) {
         m_playBtn->setText(running ? L("pl.stop") : L("pl.play"));
+        m_playBtn->setIcon(UiIcons::icon(running ? UiIcons::Name::Stop : UiIcons::Name::Play, Qt::white, 14));
         refreshThumbnails();
     });
     connect(m_manager, &WallpaperManager::activeWallpaperChanged, this, [this](const QString &, const WallpaperItem &item) {
@@ -93,7 +120,10 @@ PlaylistBar::PlaylistBar(WallpaperManager *manager, QWidget *parent)
 
 void PlaylistBar::retranslateUi() {
     m_titleLabel->setText(L("pl.title"));
-    m_playBtn->setText(m_manager->isPlaylistRunning() ? L("pl.stop") : L("pl.play"));
+    const bool running = m_manager->isPlaylistRunning();
+    m_playBtn->setText(running ? L("pl.stop") : L("pl.play"));
+    m_playBtn->setIcon(UiIcons::icon(running ? UiIcons::Name::Stop : UiIcons::Name::Play, Qt::white, 14));
+    m_nextBtn->setToolTip(L("pl.next"));
     m_addBtn->setText(L("pl.add"));
     m_configBtn->setText(L("pl.config"));
     m_saveBtn->setText(L("pl.save"));
@@ -129,7 +159,7 @@ void PlaylistBar::refreshThumbnails() {
     const QStringList &keys = m_manager->config().playlist.items;
     if (keys.isEmpty()) {
         auto *lbl = new QLabel(QStringLiteral("  —"), m_thumbsContainer);
-        lbl->setStyleSheet(QStringLiteral("color:#556275; font-size:11px;"));
+        lbl->setStyleSheet(QStringLiteral("color:#626975; font-size:11px;"));
         m_thumbsLayout->addWidget(lbl);
         return;
     }
@@ -146,23 +176,23 @@ void PlaylistBar::refreshThumbnails() {
         }
 
         auto *btn = new QPushButton(m_thumbsContainer);
-        btn->setFixedSize(46, 44);
+        btn->setFixedSize(44, 40);
         btn->setCursor(Qt::PointingHandCursor);
-        btn->setToolTip((found.isValid() ? found.title : QFileInfo(key).fileName()) + QStringLiteral("\n(Sağ tık: Kaldır)"));
+        btn->setToolTip((found.isValid() ? found.title : QFileInfo(key).fileName()) + QLatin1Char('\n') + L("pl.remove_hint"));
         const bool isActive = (!m_activeItemKey.isEmpty() && key == m_activeItemKey);
         btn->setStyleSheet(isActive
             ? QStringLiteral(
-                "QPushButton { padding:0; border:2px solid #38bdf8; border-radius:3px; background:#1c2c3d; }"
-                "QPushButton:hover { border-color:#7dd3fc; }")
+                "QPushButton { padding:0; border:2px solid #5b9bf8; border-radius:4px; background:#1f242e; }"
+                "QPushButton:hover { border-color:#93c5fd; }")
             : QStringLiteral(
-                "QPushButton { padding:0; border:1px solid #2e3b4e; border-radius:3px; background:#18202c; }"
-                "QPushButton:hover { border-color:#38bdf8; }"));
+                "QPushButton { padding:0; border:1px solid #2b2f38; border-radius:4px; background:#181a1f; }"
+                "QPushButton:hover { border-color:#5b9bf8; }"));
 
         if (found.isValid() && !found.previewPath.isEmpty() && QFileInfo::exists(found.previewPath)) {
             QPixmap px(found.previewPath);
             if (!px.isNull()) {
-                btn->setIcon(QIcon(px.scaled(44, 42, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation)));
-                btn->setIconSize(QSize(44, 42));
+                btn->setIcon(QIcon(px.scaled(42, 38, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation)));
+                btn->setIconSize(QSize(42, 38));
             }
         } else {
             btn->setText(QString::number(i + 1));
@@ -193,25 +223,42 @@ void PlaylistBar::onTogglePlay() {
 void PlaylistBar::onConfigure() {
     QDialog dlg(this);
     dlg.setWindowTitle(L("pl.title") + QStringLiteral(" — ") + L("pl.config"));
-    dlg.setStyleSheet(QStringLiteral("QDialog, QWidget { background:#181e26; color:#e2e8f0; }"));
+    dlg.setStyleSheet(QStringLiteral(R"qss(
+        QDialog, QWidget { background:#181a1f; color:#e5e9f0; font-size:12px; }
+        QSpinBox { background:#121316; border:1px solid #2b2f38; border-radius:5px; padding:5px 8px; color:#eceff4; }
+        QCheckBox { spacing:8px; color:#d8dde6; }
+        QCheckBox::indicator { width:15px; height:15px; border:1px solid #3c424f; border-radius:4px; background:#121316; }
+        QCheckBox::indicator:checked { background:#3b82f6; border-color:#3b82f6; image: url(:/icons/check.png); }
+        QPushButton { background:#242832; border:none; border-radius:5px; padding:6px 14px; color:#eceff4; font-weight:600; }
+        QPushButton:hover { background:#2d323e; }
+    )qss"));
     auto *lay = new QFormLayout(&dlg);
+    lay->setContentsMargins(16, 16, 16, 16);
+    lay->setSpacing(10);
 
     auto *intervalSpin = new QSpinBox(&dlg);
     intervalSpin->setRange(1, 720);
     intervalSpin->setValue(m_manager->config().playlist.intervalMinutes);
-    intervalSpin->setSuffix(QStringLiteral(" dk"));
+    intervalSpin->setSuffix(QLatin1Char(' ') + L("pl.minutes"));
 
-    auto *shuffleCheck = new QCheckBox(QStringLiteral("Rastgele sıra (Shuffle)"), &dlg);
+    auto *shuffleCheck = new QCheckBox(L("pl.shuffle"), &dlg);
     shuffleCheck->setChecked(m_manager->config().playlist.shuffle);
 
-    auto *pauseFsCheck = new QCheckBox(QStringLiteral("Tam ekran uygulama varken otomatik geçişi duraklat"), &dlg);
+    auto *pauseFsCheck = new QCheckBox(L("pl.pause_fs"), &dlg);
     pauseFsCheck->setChecked(m_manager->config().playlist.pauseOnFullscreen);
 
-    lay->addRow(QStringLiteral("Değiştirme süresi:"), intervalSpin);
-    lay->addRow(QString(), shuffleCheck);
-    lay->addRow(QString(), pauseFsCheck);
+    lay->addRow(L("pl.interval"), intervalSpin);
+    lay->addRow(shuffleCheck);
+    lay->addRow(pauseFsCheck);
 
     auto *btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
+    if (auto *okB = btns->button(QDialogButtonBox::Ok)) {
+        okB->setText(L("btn.ok"));
+        okB->setStyleSheet(QStringLiteral("background:#3b82f6; color:#ffffff;"));
+    }
+    if (auto *canB = btns->button(QDialogButtonBox::Cancel)) {
+        canB->setText(L("btn.cancel"));
+    }
     connect(btns, &QDialogButtonBox::accepted, &dlg, &QDialog::accept);
     connect(btns, &QDialogButtonBox::rejected, &dlg, &QDialog::reject);
     lay->addRow(btns);
@@ -228,8 +275,8 @@ void PlaylistBar::onConfigure() {
 void PlaylistBar::onSaveNamed() {
     if (m_manager->config().playlist.items.isEmpty()) return;
     bool ok = false;
-    const QString name = QInputDialog::getText(this, L("pl.save"), QStringLiteral("Oynatma listesi adı:"),
-                                               QLineEdit::Normal, QStringLiteral("Favori Listem"), &ok);
+    const QString name = QInputDialog::getText(this, L("pl.save"), L("pl.save_prompt"),
+                                               QLineEdit::Normal, L("pl.default_name"), &ok);
     if (ok && !name.trimmed().isEmpty()) {
         m_manager->config().playlist.savedPlaylists.insert(name.trimmed(), m_manager->config().playlist.items);
         m_manager->saveConfig();
@@ -240,7 +287,7 @@ void PlaylistBar::onLoadNamed() {
     const auto &saved = m_manager->config().playlist.savedPlaylists;
     if (saved.isEmpty()) return;
     bool ok = false;
-    const QString choice = QInputDialog::getItem(this, L("pl.load"), QStringLiteral("Kayıtlı liste seçin:"),
+    const QString choice = QInputDialog::getItem(this, L("pl.load"), L("pl.load_prompt"),
                                                  saved.keys(), 0, false, &ok);
     if (ok && saved.contains(choice)) {
         m_manager->config().playlist.items = saved.value(choice);

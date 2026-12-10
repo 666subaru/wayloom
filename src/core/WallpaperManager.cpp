@@ -1,5 +1,6 @@
 #include "WallpaperManager.h"
 
+#include "I18n.h"
 #include "WorkshopScanner.h"
 #include "backends/MpvVideoBackend.h"
 #include "backends/NativeSceneBackend.h"
@@ -45,6 +46,58 @@ void WallpaperManager::saveConfig() {
     ConfigManager::save(m_config);
 }
 
+int WallpaperManager::fpsForQualityPreset(const QString &preset) const {
+    const QString p = preset.trimmed().toLower();
+    if (p == QLatin1String("low")) return 30;
+    if (p == QLatin1String("medium")) return 45;
+    if (p == QLatin1String("high")) return qMin(60, m_hw.primaryRefreshHz);
+    if (p == QLatin1String("ultra")) return qBound(60, m_hw.primaryRefreshHz, 240);
+    return m_hw.recommendedFps;
+}
+
+void WallpaperManager::applyQualityPreset(const QString &preset) {
+    m_config.qualityPreset = preset;
+    const int targetFps = fpsForQualityPreset(preset);
+    for (auto it = m_config.screens.begin(); it != m_config.screens.end(); ++it) {
+        it.value().fpsLimit = targetFps;
+    }
+    for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it) {
+        if (it.value().backend) {
+            it.value().backend->setFpsLimit(targetFps);
+        }
+    }
+    saveConfig();
+}
+
+void WallpaperManager::restartActiveProtonSessions() {
+    struct PendingRestart {
+        QScreen *screen = nullptr;
+        WallpaperItem item;
+        ScreenWallpaperConfig cfg;
+    };
+    QVector<PendingRestart> toRestart;
+    for (auto it = m_sessions.constBegin(); it != m_sessions.constEnd(); ++it) {
+        if (it.value().resolvedMode != BackendMode::ProtonBridge) {
+            continue;
+        }
+        QScreen *targetScr = nullptr;
+        for (QScreen *s : QGuiApplication::screens()) {
+            if (s->name() == it.key()) {
+                targetScr = s;
+                break;
+            }
+        }
+        if (!targetScr || !it.value().item.isValid()) {
+            continue;
+        }
+        ScreenWallpaperConfig cfg = m_config.screens.value(it.key());
+        toRestart.append({targetScr, it.value().item, cfg});
+    }
+    for (const auto &entry : toRestart) {
+        applyWallpaper(entry.screen, entry.item, entry.cfg);
+    }
+}
+
 void WallpaperManager::applyAutoHardwarePreset() {
     m_hw = HardwareDetector::detect();
     m_config.qualityPreset = m_hw.recommendedQuality;
@@ -60,8 +113,12 @@ void WallpaperManager::applyAutoHardwarePreset() {
         }
     }
     saveConfig();
-    Q_EMIT statusChanged(QStringLiteral("Otomatik donanım ayarı uygulandı: %1 • %2 FPS")
-                             .arg(m_hw.recommendedQuality.toUpper())
+    QString qualLbl = L("qual.name_high");
+    if (m_hw.recommendedQuality == QLatin1String("low")) qualLbl = L("qual.name_low");
+    else if (m_hw.recommendedQuality == QLatin1String("medium")) qualLbl = L("qual.name_medium");
+    else if (m_hw.recommendedQuality == QLatin1String("ultra")) qualLbl = L("qual.name_ultra");
+    Q_EMIT statusChanged(QStringLiteral("%1: %2 • %3 FPS")
+                             .arg(L("set.auto_tune"), qualLbl)
                              .arg(m_hw.recommendedFps));
 }
 
@@ -553,6 +610,25 @@ QString WallpaperManager::activeBackendLabel(const QString &screenName) const {
         return it->backend->backendName();
     }
     return QStringLiteral("Inactive");
+}
+
+QString WallpaperManager::activeProtonName(const QString &screenName) const {
+    if (!screenName.isEmpty()) {
+        auto it = m_sessions.find(screenName);
+        if (it != m_sessions.end()) {
+            if (auto *pb = qobject_cast<ProtonBridgeBackend *>(it->backend)) {
+                return pb->activeProtonName();
+            }
+        }
+    }
+    for (auto it = m_sessions.constBegin(); it != m_sessions.constEnd(); ++it) {
+        if (auto *pb = qobject_cast<ProtonBridgeBackend *>(it->backend)) {
+            if (!pb->activeProtonName().isEmpty()) {
+                return pb->activeProtonName();
+            }
+        }
+    }
+    return {};
 }
 
 WallpaperItem WallpaperManager::activeWallpaper(const QString &screenName) const {

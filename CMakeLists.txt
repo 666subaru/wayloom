@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Wayloom VERSION 0.3.6 LANGUAGES CXX)
+project(Wayloom VERSION 0.4.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -77,6 +77,8 @@ add_executable(wayloom
     src/ui/WorkshopBrowser.cpp
     src/ui/WallpaperCard.h
     src/ui/WallpaperCard.cpp
+    src/ui/UiIcons.h
+    src/ui/UiIcons.cpp
     resources/wayloom.qrc
 )
 
@@ -116,3 +118,4 @@ target_compile_options(wayloom PRIVATE
 install(TARGETS wayloom RUNTIME DESTINATION bin)
 install(FILES packaging/wayloom.desktop DESTINATION share/applications)
 install(FILES resources/wayloom-icon.png DESTINATION share/icons/hicolor/256x256/apps RENAME wayloom.png)
+install(FILES resources/wayloom.svg DESTINATION share/icons/hicolor/scalable/apps RENAME wayloom.svg)

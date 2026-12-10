@@ -818,8 +818,10 @@ ProtonBridgeBackend::~ProtonBridgeBackend() {
 ProtonRuntime ProtonBridgeBackend::selectProtonRuntime() const {
     const QString target = !m_forcedRuntimeScript.isEmpty() ? m_forcedRuntimeScript : m_preferredProton;
     if (!target.isEmpty()) {
+        const QString canonicalTarget = QFileInfo(target).canonicalFilePath();
         for (const ProtonRuntime &rt : m_env.protonRuntimes) {
-            if (rt.protonScript == target || rt.dirPath == target || rt.name == target) {
+            if (rt.protonScript == target || rt.dirPath == target || rt.name == target ||
+                (!canonicalTarget.isEmpty() && (rt.protonScript == canonicalTarget || rt.dirPath == canonicalTarget))) {
                 return rt;
             }
         }

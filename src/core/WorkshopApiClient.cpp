@@ -1,5 +1,7 @@
 #include "WorkshopApiClient.h"
+#include "I18n.h"
 
+#include <QCoreApplication>
 #include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
@@ -17,26 +19,6 @@ namespace wayloom {
 WorkshopApiClient::WorkshopApiClient(QObject *parent)
     : QObject(parent)
     , m_nam(new QNetworkAccessManager(this)) {
-    // Ensure Qt6 OpenSSL backend loads standard Linux / SSL_CERT_FILE CA bundles
-    QSslConfiguration sslCfg = QSslConfiguration::defaultConfiguration();
-    QList<QSslCertificate> certs = sslCfg.caCertificates();
-    const QStringList caPaths = {
-        qEnvironmentVariable("SSL_CERT_FILE"),
-        QStringLiteral("/etc/ssl/certs/ca-certificates.crt"),
-        QStringLiteral("/etc/ca-certificates/extracted/tls-ca-bundle.pem"),
-        QStringLiteral("/etc/ssl/cert.pem")
-    };
-    for (const QString &p : caPaths) {
-        if (!p.isEmpty() && QFileInfo::exists(p)) {
-            const auto loaded = QSslCertificate::fromPath(p, QSsl::Pem);
-            if (!loaded.isEmpty()) {
-                certs.append(loaded);
-                break;
-            }
-        }
-    }
-    sslCfg.setCaCertificates(certs);
-    QSslConfiguration::setDefaultConfiguration(sslCfg);
 }
 
 QPixmap WorkshopApiClient::cachedImage(const QString &cacheKey) const {
@@ -44,6 +26,30 @@ QPixmap WorkshopApiClient::cachedImage(const QString &cacheKey) const {
 }
 
 void WorkshopApiClient::fetchBrowsePage(const WorkshopQuery &query) {
+    static bool sslChecked = false;
+    if (!sslChecked) {
+        sslChecked = true;
+        QSslConfiguration sslCfg = QSslConfiguration::defaultConfiguration();
+        QList<QSslCertificate> certs = sslCfg.caCertificates();
+        const QStringList caPaths = {
+            qEnvironmentVariable("SSL_CERT_FILE"),
+            QStringLiteral("/etc/ssl/certs/ca-certificates.crt"),
+            QStringLiteral("/etc/ca-certificates/extracted/tls-ca-bundle.pem"),
+            QStringLiteral("/etc/ssl/cert.pem")
+        };
+        for (const QString &p : caPaths) {
+            if (!p.isEmpty() && QFileInfo::exists(p)) {
+                const auto loaded = QSslCertificate::fromPath(p, QSsl::Pem);
+                if (!loaded.isEmpty()) {
+                    certs.append(loaded);
+                    sslCfg.setCaCertificates(certs);
+                    QSslConfiguration::setDefaultConfiguration(sslCfg);
+                    break;
+                }
+            }
+        }
+    }
+
     if (m_activeBrowseReply) {
         m_activeBrowseReply->abort();
         m_activeBrowseReply->deleteLater();
@@ -81,9 +87,13 @@ void WorkshopApiClient::fetchBrowsePage(const WorkshopQuery &query) {
     url.setQuery(q);
 
     QNetworkRequest req(url);
+    const QString ver = QCoreApplication::applicationVersion().isEmpty()
+                            ? QStringLiteral("0.4.0")
+                            : QCoreApplication::applicationVersion();
     req.setHeader(QNetworkRequest::UserAgentHeader,
-                  QStringLiteral("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Wayloom/0.3"));
+                  QStringLiteral("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Wayloom/%1").arg(ver));
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setTransferTimeout(15000);
 
     m_activeBrowseReply = m_nam->get(req);
     QNetworkReply *reply = m_activeBrowseReply;
@@ -98,7 +108,7 @@ void WorkshopApiClient::fetchBrowsePage(const WorkshopQuery &query) {
             return;
         }
         if (reply->error() != QNetworkReply::NoError) {
-            Q_EMIT errorOccurred(QStringLiteral("Steam Atölye bağlantı hatası: ") + reply->errorString());
+            Q_EMIT errorOccurred(L("ws.err_network").arg(reply->errorString()));
             return;
         }
 
@@ -108,7 +118,7 @@ void WorkshopApiClient::fetchBrowsePage(const WorkshopQuery &query) {
             QRegularExpression::DotMatchesEverythingOption);
         const auto m = ssrRe.match(html);
         if (!m.hasMatch()) {
-            Q_EMIT errorOccurred(QStringLiteral("Steam Atölye verisi ayrıştırılamadı (SSR verisi bulunamadı)."));
+            Q_EMIT errorOccurred(L("ws.err_parse"));
             return;
         }
 
@@ -131,7 +141,7 @@ void WorkshopApiClient::fetchBrowsePage(const WorkshopQuery &query) {
         }
 
         if (browseData.isEmpty()) {
-            Q_EMIT errorOccurred(QStringLiteral("Steam Atölye sonuçları alınamadı."));
+            Q_EMIT errorOccurred(L("ws.err_empty_data"));
             return;
         }
 
@@ -221,8 +231,12 @@ void WorkshopApiClient::fetchImage(const QString &url, const QString &cacheKey, 
     }
 
     QNetworkRequest req{QUrl(targetUrl)};
-    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Wayloom/0.3"));
+    const QString ver = QCoreApplication::applicationVersion().isEmpty()
+                            ? QStringLiteral("0.4.0")
+                            : QCoreApplication::applicationVersion();
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Wayloom/%1").arg(ver));
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setTransferTimeout(15000);
 
     QNetworkReply *reply = m_nam->get(req);
     connect(reply, &QNetworkReply::finished, this, [this, reply, cacheKey]() {

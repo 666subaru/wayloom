@@ -2,91 +2,131 @@
 
 #include "backends/ProtonBridgeBackend.h"
 #include "core/I18n.h"
+#include "ui/UiIcons.h"
 
 #include <QApplication>
 #include <QClipboard>
 #include <QFile>
 #include <QFileDialog>
+#include <QFileInfo>
+#include <QFontDatabase>
 #include <QFormLayout>
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QPushButton>
+#include <QRegularExpression>
 #include <QTabWidget>
 #include <QVBoxLayout>
 
 namespace wayloom {
+
+namespace {
+QString stripAnsiCodes(const QString &input) {
+    static const QRegularExpression ansiRe(
+        QStringLiteral(R"(\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)|[@-Z\\-_]))"));
+    QString out = input;
+    out.remove(ansiRe);
+    out.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    out.replace(QLatin1Char('\r'), QLatin1Char('\n'));
+    return out;
+}
+
+QString localizedQualityName(const QString &preset) {
+    if (preset == QLatin1String("low")) return L("qual.name_low");
+    if (preset == QLatin1String("medium")) return L("qual.name_medium");
+    if (preset == QLatin1String("ultra")) return L("qual.name_ultra");
+    return L("qual.name_high");
+}
+} // namespace
 
 SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
     : QDialog(parent)
     , m_manager(manager) {
     setWindowTitle(L("set.title"));
     setWindowIcon(QIcon(QStringLiteral(":/icons/wayloom.png")));
-    resize(700, 520);
+    resize(720, 540);
     setStyleSheet(QStringLiteral(R"qss(
-        QDialog, QWidget { background:#141921; color:#dce6f0; font-size:12px; }
-        QTabWidget::pane { border:1px solid #263140; background:#171d26; top:-1px; }
+        QDialog, QWidget { background:#181a1f; color:#e5e9f0; font-size:12px; }
+        QTabWidget::pane { border:1px solid #282c34; border-radius:6px; background:#1b1e24; top:-1px; }
         QTabBar::tab {
-            background:#1c232e; color:#8f9fb2; padding:9px 18px;
-            border:1px solid #263140; border-bottom:none; margin-right:2px; font-weight:600;
+            background:transparent; color:#8f96a3; padding:9px 18px;
+            border:none; border-bottom:2px solid transparent; margin-right:4px; font-weight:600;
         }
-        QTabBar::tab:selected { background:#171d26; color:#ffffff; border-top:2px solid #38bdf8; }
+        QTabBar::tab:hover { color:#e5e9f0; }
+        QTabBar::tab:selected { color:#ffffff; border-bottom:2px solid #3b82f6; }
         QComboBox, QListWidget, QPlainTextEdit {
-            background:#0f131a; border:1px solid #2a3545; border-radius:3px; padding:6px; color:#e5eef6;
+            background:#121316; border:1px solid #2b2f38; border-radius:5px; padding:6px 8px; color:#eceff4;
         }
+        QComboBox:focus, QListWidget:focus, QPlainTextEdit:focus { border-color:#5b9bf8; }
+        QComboBox::drop-down { border:none; width:22px; }
         QPushButton {
-            background:#202936; border:1px solid #324154; border-radius:3px;
-            padding:6px 14px; color:#e5eef6; font-weight:600;
+            background:#242832; border:1px solid transparent; border-radius:5px;
+            padding:6px 14px; color:#dce1ea; font-weight:600;
         }
-        QPushButton:hover { background:#2a3647; border-color:#38bdf8; }
-        QPushButton#OkBtn { background:#0284c7; border:1px solid #38bdf8; color:#ffffff; }
-        QPushButton#OkBtn:hover { background:#0ea5e9; }
-        QPushButton#AutoBtn { background:#164e63; border:1px solid #22d3ee; color:#e0f2fe; padding:8px 16px; }
-        QPushButton#AutoBtn:hover { background:#0e7490; }
-        QCheckBox { spacing:7px; color:#dce6f0; }
+        QPushButton:hover { background:#2d323e; color:#ffffff; }
+        QPushButton:pressed { background:#1d2028; }
+        QPushButton#OkBtn { background:#3b82f6; color:#ffffff; }
+        QPushButton#OkBtn:hover { background:#4f8ff7; }
+        QPushButton#OkBtn:pressed { background:#2563eb; }
+        QPushButton#AutoBtn {
+            background:#202736; border:1px solid #2f3f5c; color:#cfe1ff; padding:9px 16px;
+        }
+        QPushButton#AutoBtn:hover { background:#273247; border-color:#5b9bf8; color:#ffffff; }
+        QCheckBox { spacing:8px; color:#d8dde6; }
         QCheckBox::indicator {
-            width:14px; height:14px; border:1px solid #435266; border-radius:3px; background:#0f131a;
+            width:15px; height:15px; border:1px solid #3c424f; border-radius:4px; background:#121316;
         }
+        QCheckBox::indicator:hover { border-color:#5b9bf8; }
         QCheckBox::indicator:checked {
-            background:#0284c7; border-color:#38bdf8;
+            background:#3b82f6; border-color:#3b82f6;
             image: url(:/icons/check.png);
         }
     )qss"));
 
     auto *root = new QVBoxLayout(this);
-    root->setContentsMargins(12, 12, 12, 12);
-    root->setSpacing(10);
+    root->setContentsMargins(14, 14, 14, 14);
+    root->setSpacing(12);
 
     auto *tabs = new QTabWidget(this);
 
     // ================= TAB 1: PERFORMANCE & GPU =================
     auto *perfTab = new QWidget(tabs);
     auto *perfLayout = new QVBoxLayout(perfTab);
-    perfLayout->setContentsMargins(14, 14, 14, 14);
-    perfLayout->setSpacing(12);
+    perfLayout->setContentsMargins(16, 16, 16, 16);
+    perfLayout->setSpacing(14);
 
-    auto *autoBtn = new QPushButton(QStringLiteral("⚡ ") + L("set.auto_tune"), perfTab);
+    auto *autoBtn = new QPushButton(L("set.auto_tune"), perfTab);
     autoBtn->setObjectName(QStringLiteral("AutoBtn"));
+    autoBtn->setIcon(UiIcons::icon(UiIcons::Name::AutoTune, QColor(0x93, 0xc5, 0xfd), 16));
+    autoBtn->setIconSize(QSize(16, 16));
     connect(autoBtn, &QPushButton::clicked, this, &SettingsDialog::onAutoTuneClicked);
     perfLayout->addWidget(autoBtn);
 
     auto *perfForm = new QFormLayout();
     perfForm->setSpacing(10);
+    perfForm->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
+
+    const auto &hw = m_manager->hardware();
 
     m_qualityCombo = new QComboBox(perfTab);
-    m_qualityCombo->addItem(QStringLiteral("Otomatik (Auto)"), QStringLiteral("auto"));
-    m_qualityCombo->addItem(QStringLiteral("Düşük (Low • 30 FPS)"), QStringLiteral("low"));
-    m_qualityCombo->addItem(QStringLiteral("Orta (Medium • 30-60 FPS)"), QStringLiteral("medium"));
-    m_qualityCombo->addItem(QStringLiteral("Yüksek (High • 60 FPS)"), QStringLiteral("high"));
-    m_qualityCombo->addItem(QStringLiteral("Ultra (Max FPS)"), QStringLiteral("ultra"));
+    m_qualityCombo->addItem(L("qual.auto"), QStringLiteral("auto"));
+    m_qualityCombo->addItem(L("qual.low"), QStringLiteral("low"));
+    m_qualityCombo->addItem(L("qual.medium"), QStringLiteral("medium"));
+    m_qualityCombo->addItem(L("qual.high"), QStringLiteral("high"));
+    m_qualityCombo->addItem(L("qual.ultra").arg(hw.primaryRefreshHz), QStringLiteral("ultra"));
     int qIdx = m_qualityCombo->findData(m_manager->config().qualityPreset);
     if (qIdx >= 0) m_qualityCombo->setCurrentIndex(qIdx);
 
     m_gpuCombo = new QComboBox(perfTab);
     m_gpuCombo->addItem(L("set.gpu_auto"), QString());
-    for (const auto &g : m_manager->hardware().gpus) {
-        const QString lbl = QStringLiteral("%1 [%2]%3")
-                                .arg(g.name, g.pciId, g.discrete ? QStringLiteral(" ★ dGPU") : QStringLiteral(" (iGPU)"));
+    for (const auto &g : hw.gpus) {
+        const QString cleanName = g.displayName.isEmpty() ? g.name : g.displayName;
+        const QString roleTag = g.discrete ? L("set.gpu_dgpu") : L("set.gpu_igpu");
+        const QString lbl = QStringLiteral("%1 (%2)").arg(cleanName, roleTag);
         m_gpuCombo->addItem(lbl, g.pciId);
+        m_gpuCombo->setItemData(m_gpuCombo->count() - 1,
+                                QStringLiteral("%1 [PCI %2]").arg(g.name, g.pciId),
+                                Qt::ToolTipRole);
     }
     int gIdx = m_gpuCombo->findData(m_manager->config().preferredGpuPciId);
     if (gIdx >= 0) m_gpuCombo->setCurrentIndex(gIdx);
@@ -110,25 +150,43 @@ SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
     perfForm->addRow(L("set.pause_fullscreen"), m_fullscreenActionCombo);
     perfLayout->addLayout(perfForm);
 
-    const auto &hw = m_manager->hardware();
     QStringList gpuLines;
     for (const auto &g : hw.gpus) {
-        gpuLines.append(QStringLiteral("%1 (%2)").arg(g.name, g.pciId));
+        const QString cleanName = g.displayName.isEmpty() ? g.name : g.displayName;
+        gpuLines.append(cleanName);
     }
+    const QString powerStr = hw.hasBattery
+                                 ? (hw.onBattery ? L("set.hw_power_battery") : L("set.hw_power_ac_laptop"))
+                                 : L("set.hw_power_desktop");
+    QString profileDetail = QStringLiteral("%1 (%2 FPS)")
+                                .arg(localizedQualityName(hw.recommendedQuality))
+                                .arg(hw.recommendedFps);
+    if (hw.hasBattery && hw.primaryRefreshHz > hw.recommendedFps) {
+        profileDetail = QStringLiteral("%1 (%2)")
+                            .arg(localizedQualityName(hw.recommendedQuality),
+                                 L("set.hw_laptop_note").arg(hw.primaryRefreshHz));
+    }
+
     m_hwSummaryLabel = new QLabel(perfTab);
     m_hwSummaryLabel->setWordWrap(true);
-    m_hwSummaryLabel->setStyleSheet(QStringLiteral("background:#0f131a; border:1px solid #263140; border-radius:4px; padding:10px; line-height:1.5;"));
+    m_hwSummaryLabel->setStyleSheet(QStringLiteral(
+        "background:#121316; border:1px solid #262a32; border-radius:6px; padding:12px; color:#cbd2dc;"));
     m_hwSummaryLabel->setText(QStringLiteral(
-        "<b>Algılanan GPU:</b> %1<br>"
-        "<b>Ekran Yenileme Hızı:</b> %2 Hz<br>"
-        "<b>Güç Kaynağı:</b> %3<br>"
-        "<b>Önerilen Profil:</b> %4 (%5 FPS • OpenGL/Vulkan GPU Aktif)"
+        "<div style='line-height:1.65;'>"
+        "<b style='color:#eceff4;'>%1</b> %2<br>"
+        "<b style='color:#eceff4;'>%3</b> %4 Hz<br>"
+        "<b style='color:#eceff4;'>%5</b> %6<br>"
+        "<b style='color:#eceff4;'>%7</b> %8"
+        "</div>"
     ).arg(
-        gpuLines.isEmpty() ? QStringLiteral("OpenGL / Vulkan GPU") : gpuLines.join(QStringLiteral(" | ")),
+        L("set.hw_gpu"),
+        gpuLines.isEmpty() ? QStringLiteral("OpenGL / Vulkan GPU") : gpuLines.join(QStringLiteral("  •  ")),
+        L("set.hw_refresh"),
         QString::number(hw.primaryRefreshHz),
-        hw.hasBattery ? (hw.onBattery ? QStringLiteral("Pil (Dizüstü)") : QStringLiteral("Şarjda (Dizüstü)")) : QStringLiteral("Masaüstü AC"),
-        hw.recommendedQuality.toUpper(),
-        QString::number(hw.recommendedFps)
+        L("set.hw_power"),
+        powerStr,
+        L("set.hw_profile"),
+        profileDetail
     ));
     perfLayout->addWidget(m_hwSummaryLabel);
     perfLayout->addStretch(1);
@@ -138,10 +196,11 @@ SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
     // ================= TAB 2: GENERAL & LANGUAGE =================
     auto *generalTab = new QWidget(tabs);
     auto *genLayout = new QVBoxLayout(generalTab);
-    genLayout->setContentsMargins(14, 14, 14, 14);
-    genLayout->setSpacing(10);
+    genLayout->setContentsMargins(16, 16, 16, 16);
+    genLayout->setSpacing(12);
 
     auto *langForm = new QFormLayout();
+    langForm->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
     m_languageCombo = new QComboBox(generalTab);
     for (const auto &lang : I18n::supportedLanguages()) {
         m_languageCombo->addItem(lang.nativeName, lang.code);
@@ -159,7 +218,7 @@ SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
     m_trayCheck->setChecked(m_manager->config().minimizeToTray);
     genLayout->addWidget(m_trayCheck);
 
-    genLayout->addWidget(new QLabel(QStringLiteral("Ekstra Yerel Duvar Kağıdı Klasörleri:"), generalTab));
+    genLayout->addWidget(new QLabel(L("set.extra_folders"), generalTab));
     m_folderList = new QListWidget(generalTab);
     for (const QString &dir : m_manager->config().customDirs) {
         m_folderList->addItem(dir);
@@ -167,8 +226,10 @@ SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
     genLayout->addWidget(m_folderList, 1);
 
     auto *folderBtns = new QHBoxLayout();
-    auto *addBtn = new QPushButton(QStringLiteral("+ Klasör Ekle"), generalTab);
-    auto *remBtn = new QPushButton(QStringLiteral("Seçiliyi Kaldır"), generalTab);
+    auto *addBtn = new QPushButton(L("set.add_folder"), generalTab);
+    addBtn->setIcon(UiIcons::icon(UiIcons::Name::FolderPlus, QColor(0xd5, 0xdb, 0xe5), 15));
+    auto *remBtn = new QPushButton(L("set.remove_folder"), generalTab);
+    remBtn->setIcon(UiIcons::icon(UiIcons::Name::Trash, QColor(0xd5, 0xdb, 0xe5), 15));
     connect(addBtn, &QPushButton::clicked, this, &SettingsDialog::onAddFolder);
     connect(remBtn, &QPushButton::clicked, this, &SettingsDialog::onRemoveFolder);
     folderBtns->addWidget(addBtn);
@@ -181,24 +242,23 @@ SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
     // ================= TAB 3: PROTON & ENGINE =================
     auto *engineTab = new QWidget(tabs);
     auto *engLayout = new QVBoxLayout(engineTab);
-    engLayout->setContentsMargins(14, 14, 14, 14);
+    engLayout->setContentsMargins(16, 16, 16, 16);
     engLayout->setSpacing(12);
 
     auto *form = new QFormLayout();
     form->setSpacing(10);
+    form->setLabelAlignment(Qt::AlignLeft | Qt::AlignVCenter);
 
     m_protonCombo = new QComboBox(engineTab);
     if (m_manager->environment().protonRuntimes.isEmpty()) {
-        m_protonCombo->addItem(QStringLiteral("Proton bulunamadı"), QString());
+        m_protonCombo->addItem(L("set.proton_none"), QString());
     } else {
         const ProtonRuntime &bestRt = m_manager->environment().protonRuntimes.first();
-        m_protonCombo->addItem(
-            QStringLiteral("Otomatik — Önerilen (%1)").arg(bestRt.name),
-            QString());
+        m_protonCombo->addItem(L("set.proton_auto").arg(bestRt.name), QString());
         for (const ProtonRuntime &rt : m_manager->environment().protonRuntimes) {
             QStringList tags;
             if (rt.isVideoTextureSafe() && rt.hasFullMediaCodecs) {
-                tags << QStringLiteral("Önerilen • Video Doku");
+                tags << L("set.proton_rec_tag");
             } else if (rt.majorVersion >= 11) {
                 tags << QStringLiteral("Wine 11");
             }
@@ -210,10 +270,28 @@ SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
                 : QStringLiteral("%1 (%2)").arg(rt.name, tags.join(QStringLiteral(" • ")));
             m_protonCombo->addItem(label, rt.protonScript);
         }
-        if (m_manager->config().preferredProton.isEmpty()) {
+
+        const QString savedPref = m_manager->config().preferredProton;
+        if (savedPref.isEmpty()) {
             m_protonCombo->setCurrentIndex(0);
         } else {
-            const int idx = m_protonCombo->findData(m_manager->config().preferredProton);
+            int idx = m_protonCombo->findData(savedPref);
+            if (idx < 0) {
+                const QString canon = QFileInfo(savedPref).canonicalFilePath();
+                if (!canon.isEmpty()) {
+                    idx = m_protonCombo->findData(canon);
+                }
+            }
+            if (idx < 0) {
+                // Match by runtime directory/name fallback
+                for (int i = 1; i < m_protonCombo->count(); ++i) {
+                    const QString itemScript = m_protonCombo->itemData(i).toString();
+                    if (QFileInfo(itemScript).dir().dirName() == QFileInfo(savedPref).dir().dirName()) {
+                        idx = i;
+                        break;
+                    }
+                }
+            }
             m_protonCombo->setCurrentIndex(idx >= 0 ? idx : 0);
         }
     }
@@ -222,37 +300,51 @@ SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
     m_headlessGamescopeCheck->setChecked(m_manager->config().useHeadlessGamescope);
 
     form->addRow(L("set.proton"), m_protonCombo);
-    form->addRow(QString(), m_headlessGamescopeCheck);
+    form->addRow(m_headlessGamescopeCheck);
     engLayout->addLayout(form);
 
     const auto &env = m_manager->environment();
     auto mark = [](bool ok) {
-        return ok ? QStringLiteral("<span style='color:#4ade80;'>Hazır</span>")
-                  : QStringLiteral("<span style='color:#f87171;'>Bulunamadı</span>");
+        return ok ? QStringLiteral("<span style='color:#4ade80;'>%1</span>").arg(L("set.status_ready"))
+                  : QStringLiteral("<span style='color:#f87171;'>%1</span>").arg(L("set.status_missing"));
     };
+    auto markOptional = [](bool ok) {
+        return ok ? QStringLiteral("<span style='color:#4ade80;'>%1</span>").arg(L("set.status_ready"))
+                  : QStringLiteral("<span style='color:#8f96a3;'>%1</span>").arg(L("set.status_optional"));
+    };
+
+    const QString activeProton = m_manager->activeProtonName();
+    const QString activeProtonHtml = activeProton.isEmpty()
+        ? QStringLiteral("<span style='color:#8f96a3;'>%1</span>").arg(L("set.proton_inactive"))
+        : QStringLiteral("<span style='color:#60a5fa;'>%1</span>").arg(activeProton.toHtmlEscaped());
 
     auto *diagLabel = new QLabel(engineTab);
     diagLabel->setWordWrap(true);
-    diagLabel->setStyleSheet(QStringLiteral("background:#0f131a; border:1px solid #263140; border-radius:4px; padding:10px; line-height:1.5;"));
+    diagLabel->setStyleSheet(QStringLiteral(
+        "background:#121316; border:1px solid #262a32; border-radius:6px; padding:12px; color:#cbd2dc;"));
     diagLabel->setText(QStringLiteral(
-        "<b>Wayland Oturumu:</b> %1 (LayerShellQt / wlr-layer-shell)<br>"
-        "<b>Native Video:</b> %2 (libmpv OpenGL GPU)<br>"
-        "<b>Native Web:</b> %3 (Qt6 Chromium GPU)<br>"
-        "<b>Steam Wallpaper Engine:</b> %4<br>"
-        "<b>Proton Sürümleri:</b> %5 (%6 adet)<br>"
-        "<b>umu-run (SLR Köprüsü):</b> %7<br>"
-        "<b>Gamescope + PipeWire:</b> %8<br>"
-        "<b>linux-wallpaperengine:</b> %9"
+        "<div style='line-height:1.65;'>"
+        "<b style='color:#eceff4;'>%1</b> %2 (LayerShellQt / wlr-layer-shell)<br>"
+        "<b style='color:#eceff4;'>%3</b> %4 (libmpv OpenGL GPU)<br>"
+        "<b style='color:#eceff4;'>%5</b> %6 (Qt6 Chromium GPU)<br>"
+        "<b style='color:#eceff4;'>%7</b> %8<br>"
+        "<b style='color:#eceff4;'>%9</b> %10 (%11)<br>"
+        "<b style='color:#eceff4;'>%12</b> %13<br>"
+        "<b style='color:#eceff4;'>%14</b> %15<br>"
+        "<b style='color:#eceff4;'>%16</b> %17<br>"
+        "<b style='color:#eceff4;'>%18</b> %19"
+        "</div>"
     ).arg(
-        QGuiApplication::platformName(),
-        mark(true),
-        mark(true),
-        mark(!env.wallpaperEngineExe.isEmpty()),
-        mark(!env.protonRuntimes.isEmpty()),
-        QString::number(env.protonRuntimes.size()),
-        mark(!env.umuRunPath.isEmpty()),
-        mark(!env.gamescopePath.isEmpty()),
-        mark(!env.linuxWallpaperEnginePath.isEmpty())
+        L("set.diag_wayland"), QGuiApplication::platformName(),
+        L("set.diag_video"), mark(true),
+        L("set.diag_web"), mark(true),
+        L("set.diag_we"), mark(!env.wallpaperEngineExe.isEmpty()),
+        L("set.diag_proton"), mark(!env.protonRuntimes.isEmpty()),
+        L("set.diag_count").arg(env.protonRuntimes.size()),
+        L("set.proton_active"), activeProtonHtml,
+        L("set.diag_umu"), mark(!env.umuRunPath.isEmpty()),
+        L("set.diag_gamescope"), mark(!env.gamescopePath.isEmpty()),
+        L("set.diag_lwe"), markOptional(!env.linuxWallpaperEnginePath.isEmpty())
     ));
     engLayout->addWidget(diagLabel);
     engLayout->addStretch(1);
@@ -262,19 +354,20 @@ SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
     // ================= TAB 4: LOGS =================
     auto *logTab = new QWidget(tabs);
     auto *logLayout = new QVBoxLayout(logTab);
-    logLayout->setContentsMargins(12, 12, 12, 12);
-    logLayout->setSpacing(8);
+    logLayout->setContentsMargins(14, 14, 14, 14);
+    logLayout->setSpacing(10);
 
     auto *logHeader = new QHBoxLayout();
     m_logSourceCombo = new QComboBox(logTab);
-    m_logSourceCombo->addItem(QStringLiteral("Proton Köprüsü Logu (proton-bridge.log)"),
-                              ProtonBridgeBackend::logFilePath());
-    m_logSourceCombo->addItem(QStringLiteral("Uygulama Logu (wayloom.log)"),
-                              ProtonBridgeBackend::appLogFilePath());
+    m_logSourceCombo->addItem(L("set.log_proton"), ProtonBridgeBackend::logFilePath());
+    m_logSourceCombo->addItem(L("set.log_app"), ProtonBridgeBackend::appLogFilePath());
     connect(m_logSourceCombo, &QComboBox::currentIndexChanged, this, &SettingsDialog::refreshLogs);
     logHeader->addWidget(m_logSourceCombo);
+
     auto *refreshLogBtn = new QPushButton(L("btn.refresh"), logTab);
-    auto *copyLogBtn = new QPushButton(QStringLiteral("Kopyala"), logTab);
+    refreshLogBtn->setIcon(UiIcons::icon(UiIcons::Name::Refresh, QColor(0xd5, 0xdb, 0xe5), 15));
+    auto *copyLogBtn = new QPushButton(L("btn.copy"), logTab);
+    copyLogBtn->setIcon(UiIcons::icon(UiIcons::Name::Copy, QColor(0xd5, 0xdb, 0xe5), 15));
     connect(refreshLogBtn, &QPushButton::clicked, this, &SettingsDialog::refreshLogs);
     connect(copyLogBtn, &QPushButton::clicked, this, [this]() {
         QApplication::clipboard()->setText(m_logView->toPlainText());
@@ -285,7 +378,8 @@ SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
 
     m_logView = new QPlainTextEdit(logTab);
     m_logView->setReadOnly(true);
-    QFont mono(QStringLiteral("monospace"));
+    m_logView->setLineWrapMode(QPlainTextEdit::NoWrap);
+    QFont mono = QFontDatabase::systemFont(QFontDatabase::FixedFont);
     mono.setPointSize(9);
     m_logView->setFont(mono);
 
@@ -304,6 +398,11 @@ SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
     connect(cancelBtn, &QPushButton::clicked, this, &QDialog::reject);
     connect(okBtn, &QPushButton::clicked, this, [this]() {
         const QString prevLang = m_manager->config().language;
+        const QString prevQuality = m_manager->config().qualityPreset;
+        const QString prevProton = m_manager->config().preferredProton;
+        const QString prevGpu = m_manager->config().preferredGpuPciId;
+        const bool prevHeadless = m_manager->config().useHeadlessGamescope;
+
         m_manager->config().qualityPreset = m_qualityCombo->currentData().toString();
         m_manager->config().preferredGpuPciId = m_gpuCombo->currentData().toString();
         m_manager->config().onBatteryAction = m_batteryActionCombo->currentData().toString();
@@ -315,6 +414,37 @@ SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
         m_manager->config().useHeadlessGamescope = m_headlessGamescopeCheck->isChecked();
         m_manager->saveConfig();
         ConfigManager::syncAutostartDesktopFile(m_manager->config().autostart);
+
+        if (m_manager->config().qualityPreset != prevQuality) {
+            m_manager->applyQualityPreset(m_manager->config().qualityPreset);
+        }
+
+        // Immediately sync active Proton sessions if runtime, GPU, or isolation mode changed
+        const bool protonSettingChanged =
+            (m_manager->config().preferredProton != prevProton) ||
+            (m_manager->config().preferredGpuPciId != prevGpu) ||
+            (m_manager->config().useHeadlessGamescope != prevHeadless);
+
+        // Also reconcile if Auto/preferredProton differs from what is currently running
+        bool runningDiffersFromSelection = false;
+        const QString activeRt = m_manager->activeProtonName();
+        if (!activeRt.isEmpty() && !m_manager->environment().protonRuntimes.isEmpty()) {
+            const QString selectedScript = m_manager->config().preferredProton;
+            QString expectedName = m_manager->environment().protonRuntimes.first().name;
+            if (!selectedScript.isEmpty()) {
+                for (const auto &rt : m_manager->environment().protonRuntimes) {
+                    if (rt.protonScript == selectedScript) {
+                        expectedName = rt.name;
+                        break;
+                    }
+                }
+            }
+            runningDiffersFromSelection = (activeRt != expectedName);
+        }
+
+        if (protonSettingChanged || runningDiffersFromSelection) {
+            m_manager->restartActiveProtonSessions();
+        }
 
         if (m_manager->config().language != prevLang) {
             I18n::instance().setLanguage(m_manager->config().language);
@@ -339,7 +469,7 @@ void SettingsDialog::onAutoTuneClicked() {
 }
 
 void SettingsDialog::onAddFolder() {
-    const QString dir = QFileDialog::getExistingDirectory(this, QStringLiteral("Duvar Kağıdı Klasörü Seç"));
+    const QString dir = QFileDialog::getExistingDirectory(this, L("set.choose_folder"));
     if (dir.isEmpty()) return;
     if (!m_manager->config().customDirs.contains(dir)) {
         m_manager->config().customDirs.append(dir);
@@ -363,9 +493,9 @@ void SettingsDialog::refreshLogs() {
                                           : ProtonBridgeBackend::logFilePath();
     QFile f(path);
     if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
-        m_logView->setPlainText(QString::fromUtf8(f.readAll()));
+        m_logView->setPlainText(stripAnsiCodes(QString::fromUtf8(f.readAll())));
     } else {
-        m_logView->setPlainText(QStringLiteral("Henüz log dosyası oluşturulmadı: ") + path);
+        m_logView->setPlainText(L("set.log_missing").arg(path));
     }
 }
 

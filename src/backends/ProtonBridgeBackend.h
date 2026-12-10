@@ -72,6 +72,7 @@ public:
 
     QString backendName() const override { return QStringLiteral("Proton Bridge (GPU PipeWire)"); }
     QWidget *widget() override { return m_canvas; }
+    QString activeProtonName() const { return m_activeRuntime.name; }
 
     bool start(const WallpaperItem &item, const QSize &targetSize) override;
     void stop() override;

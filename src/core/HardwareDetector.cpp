@@ -10,6 +10,35 @@
 
 namespace wayloom {
 
+namespace {
+QString makeCleanGpuName(const QString &rawName, const QString &vendor) {
+    QString s = rawName.trimmed();
+    // Strip trailing "(rev XX)"
+    static const QRegularExpression revRe(QStringLiteral(R"(\s*\(rev\s+[0-9a-fA-F]+\)\s*$)"));
+    s.remove(revRe);
+
+    // Prefer the marketing name inside brackets when present, e.g.
+    // "NVIDIA Corporation GA104M [GeForce RTX 3070 Mobile / Max-Q]" -> "NVIDIA GeForce RTX 3070 Mobile / Max-Q"
+    // "Intel Corporation TigerLake-H GT1 [UHD Graphics]" -> "Intel UHD Graphics (TigerLake-H)"
+    static const QRegularExpression bracketRe(QStringLiteral(R"(^(.+?)\[([^\]]+)\](.*)$)"));
+    const auto bm = bracketRe.match(s);
+    if (bm.hasMatch()) {
+        const QString marketing = bm.captured(2).trimmed();
+        if (!marketing.isEmpty()) {
+            if (vendor != QLatin1String("Unknown") && !marketing.startsWith(vendor, Qt::CaseInsensitive)) {
+                return vendor + QLatin1Char(' ') + marketing;
+            }
+            return marketing;
+        }
+    }
+
+    s.replace(QStringLiteral("NVIDIA Corporation "), QStringLiteral("NVIDIA "));
+    s.replace(QStringLiteral("Intel Corporation "), QStringLiteral("Intel "));
+    s.replace(QStringLiteral("Advanced Micro Devices, Inc. "), QStringLiteral("AMD "));
+    return s.simplified();
+}
+} // namespace
+
 bool HardwareDetector::isOnBatteryPower() {
     QDir psDir(QStringLiteral("/sys/class/power_supply"));
     if (!psDir.exists()) {
@@ -85,6 +114,7 @@ SystemHardwareProfile HardwareDetector::detect() {
             } else {
                 info.vendor = QStringLiteral("Unknown");
             }
+            info.displayName = makeCleanGpuName(info.name, info.vendor);
             prof.gpus.append(info);
         }
     }
@@ -96,8 +126,13 @@ SystemHardwareProfile HardwareDetector::detect() {
     }
 
     if (hasDiscrete) {
-        prof.recommendedQuality = QStringLiteral("high");
-        prof.recommendedFps = qMin(60, prof.primaryRefreshHz);
+        if (!prof.hasBattery && prof.primaryRefreshHz >= 120) {
+            prof.recommendedQuality = QStringLiteral("ultra");
+            prof.recommendedFps = qMin(144, prof.primaryRefreshHz);
+        } else {
+            prof.recommendedQuality = QStringLiteral("high");
+            prof.recommendedFps = qMin(60, prof.primaryRefreshHz);
+        }
     } else {
         prof.recommendedQuality = QStringLiteral("medium");
         prof.recommendedFps = prof.hasBattery ? 30 : qMin(60, prof.primaryRefreshHz);

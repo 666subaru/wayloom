@@ -98,7 +98,7 @@ inline WallpaperType wallpaperTypeFromString(const QString &str) {
 inline QString ageRatingToTr(AgeRating r) {
     switch (r) {
     case AgeRating::Everyone: return QStringLiteral("Herkes (G)");
-    case AgeRating::Questionable: return QStringLiteral("Şüpheli (PG-13)");
+    case AgeRating::Questionable: return QStringLiteral("Ebeveyn Rehberliği (PG-13)");
     case AgeRating::Mature: return QStringLiteral("Yetişkin (18+)");
     }
     return QStringLiteral("Herkes (G)");

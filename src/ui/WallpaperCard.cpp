@@ -1,8 +1,6 @@
 #include "WallpaperCard.h"
 #include "core/I18n.h"
 
-#include "core/I18n.h"
-
 #include <QContextMenuEvent>
 #include <QEasingCurve>
 #include <QFileInfo>
@@ -21,6 +19,25 @@ QHash<QString, QPixmap> &thumbCache() {
     static QHash<QString, QPixmap> cache;
     return cache;
 }
+
+QString localizedTypeName(WallpaperType t) {
+    switch (t) {
+    case WallpaperType::Video: return L("type.video");
+    case WallpaperType::Web: return L("type.web");
+    case WallpaperType::Scene: return L("type.scene");
+    case WallpaperType::Application: return L("type.app");
+    default: return L("type.other");
+    }
+}
+
+QString localizedAgeName(AgeRating r) {
+    switch (r) {
+    case AgeRating::Everyone: return L("age.everyone");
+    case AgeRating::Questionable: return L("age.questionable");
+    case AgeRating::Mature: return L("age.mature");
+    }
+    return L("age.everyone");
+}
 } // namespace
 
 WallpaperCard::WallpaperCard(const WallpaperItem &item, bool favorite, int tileSize, QWidget *parent)
@@ -34,18 +51,18 @@ WallpaperCard::WallpaperCard(const WallpaperItem &item, bool favorite, int tileS
     setMouseTracking(true);
     setToolTip(QStringLiteral("%1\n%2 • %3 • %4")
                    .arg(m_item.title,
-                        wallpaperTypeToTr(m_item.type),
-                        ageRatingToTr(m_item.ageRating),
+                        localizedTypeName(m_item.type),
+                        localizedAgeName(m_item.ageRating),
                         formatFileSize(m_item.sizeBytes)));
 
-    m_hoverAnim->setDuration(160);
+    m_hoverAnim->setDuration(150);
     m_hoverAnim->setEasingCurve(QEasingCurve::OutCubic);
     connect(m_hoverAnim, &QVariantAnimation::valueChanged, this, [this](const QVariant &v) {
         m_hoverProg = v.toReal();
         update();
     });
 
-    m_pressAnim->setDuration(95);
+    m_pressAnim->setDuration(90);
     m_pressAnim->setEasingCurve(QEasingCurve::OutQuad);
     connect(m_pressAnim, &QVariantAnimation::valueChanged, this, [this](const QVariant &v) {
         m_pressProg = v.toReal();
@@ -90,8 +107,7 @@ void WallpaperCard::paintEvent(QPaintEvent *) {
     p.setRenderHint(QPainter::Antialiasing, true);
     p.setRenderHint(QPainter::SmoothPixmapTransform, true);
 
-    // Tactile press-in scale effect (shrinks slightly to 95.5% when pressed)
-    const qreal pressScale = 1.0 - 0.045 * m_pressProg;
+    const qreal pressScale = 1.0 - 0.035 * m_pressProg;
     const QPointF center(width() * 0.5, height() * 0.5);
     p.translate(center);
     p.scale(pressScale, pressScale);
@@ -99,47 +115,36 @@ void WallpaperCard::paintEvent(QPaintEvent *) {
 
     const QRectF r = QRectF(rect()).adjusted(1.0, 1.0, -1.0, -1.0);
     QPainterPath clip;
-    clip.addRoundedRect(r, 5.0, 5.0);
+    clip.addRoundedRect(r, 6.0, 6.0);
     p.setClipPath(clip);
 
-    // Smooth hover zoom inside tile (1.00 -> 1.07)
     if (!m_cover.isNull()) {
-        const qreal zoom = 1.0 + 0.07 * m_hoverProg;
+        const qreal zoom = 1.0 + 0.055 * m_hoverProg;
         const qreal dw = r.width() * zoom;
         const qreal dh = r.height() * zoom;
         const QRectF target(r.center().x() - dw * 0.5, r.center().y() - dh * 0.5, dw, dh);
         p.drawPixmap(target, m_cover, m_cover.rect());
     } else {
-        p.fillRect(r, QColor(0x14, 0x18, 0x1f));
-        p.setPen(QColor(0x63, 0x70, 0x82));
+        p.fillRect(r, QColor(0x1b, 0x1e, 0x24));
+        p.setPen(QColor(0x6b, 0x72, 0x80));
         QFont f = font();
-        f.setPointSize(11);
+        f.setPointSize(10);
         f.setBold(true);
         p.setFont(f);
-        const auto locType = [](WallpaperType t) {
-            switch (t) {
-            case WallpaperType::Video: return L("type.video");
-            case WallpaperType::Web: return L("type.web");
-            case WallpaperType::Scene: return L("type.scene");
-            case WallpaperType::Application: return L("type.app");
-            default: return wallpaperTypeToTr(t);
-            }
-        };
-        p.drawText(r, Qt::AlignCenter, locType(m_item.type).toUpper());
+        p.drawText(r, Qt::AlignCenter, I18n::instance().toUpper(localizedTypeName(m_item.type)));
     }
 
-    // Subtle luminous hover wash
     if (m_hoverProg > 0.01) {
-        p.fillRect(r, QColor(70, 190, 235, static_cast<int>(18 * m_hoverProg)));
+        p.fillRect(r, QColor(255, 255, 255, static_cast<int>(12 * m_hoverProg)));
     }
 
-    // Subtle animated bottom gradient title bar
-    const qreal barH = 38.0 + 4.0 * m_hoverProg;
-    QLinearGradient grad(0, r.bottom() - barH - 12.0, 0, r.bottom());
-    grad.setColorAt(0.0, QColor(8, 12, 18, 0));
-    grad.setColorAt(0.45, QColor(10, 15, 22, 185));
-    grad.setColorAt(1.0, QColor(8, 12, 18, 238));
-    p.fillRect(QRectF(r.left(), r.bottom() - barH - 12.0, r.width(), barH + 14.0), grad);
+    // Smooth bottom gradient for crisp title legibility
+    const qreal barH = 38.0 + 3.0 * m_hoverProg;
+    QLinearGradient grad(0, r.bottom() - barH - 14.0, 0, r.bottom());
+    grad.setColorAt(0.0, QColor(12, 13, 16, 0));
+    grad.setColorAt(0.5, QColor(14, 15, 19, 190));
+    grad.setColorAt(1.0, QColor(12, 13, 16, 242));
+    p.fillRect(QRectF(r.left(), r.bottom() - barH - 14.0, r.width(), barH + 16.0), grad);
 
     QFont titleFont = font();
     titleFont.setPointSize(9);
@@ -147,16 +152,16 @@ void WallpaperCard::paintEvent(QPaintEvent *) {
     p.setFont(titleFont);
     QFontMetrics fm(titleFont);
     const QString elided = fm.elidedText(m_item.title, Qt::ElideRight, static_cast<int>(r.width()) - 14);
-    p.setPen(QColor(240, 246, 252));
-    p.drawText(QRectF(r.left() + 7, r.bottom() - 24 - 1.5 * m_hoverProg, r.width() - 14, 20),
+    p.setPen(QColor(238, 241, 246));
+    p.drawText(QRectF(r.left() + 8, r.bottom() - 24 - 1.0 * m_hoverProg, r.width() - 16, 20),
                Qt::AlignLeft | Qt::AlignVCenter, elided);
 
-    // Subtle floating play hint in center on hover
+    // Subtle centered play indicator on hover
     if (m_hoverProg > 0.05) {
-        const qreal radius = 15.0 + 2.0 * m_hoverProg;
+        const qreal radius = 15.0 + 1.5 * m_hoverProg;
         const QPointF c(r.center().x(), r.center().y() - 6.0);
-        p.setPen(QPen(QColor(110, 215, 245, static_cast<int>(170 * m_hoverProg)), 1.2));
-        p.setBrush(QColor(12, 18, 28, static_cast<int>(145 * m_hoverProg)));
+        p.setPen(QPen(QColor(255, 255, 255, static_cast<int>(140 * m_hoverProg)), 1.2));
+        p.setBrush(QColor(18, 20, 26, static_cast<int>(165 * m_hoverProg)));
         p.drawEllipse(c, radius, radius);
 
         QPainterPath tri;
@@ -165,46 +170,37 @@ void WallpaperCard::paintEvent(QPaintEvent *) {
         tri.lineTo(c.x() - 4.0, c.y() + 6.0);
         tri.closeSubpath();
         p.setPen(Qt::NoPen);
-        p.setBrush(QColor(235, 250, 255, static_cast<int>(230 * m_hoverProg)));
+        p.setBrush(QColor(248, 250, 252, static_cast<int>(235 * m_hoverProg)));
         p.drawPath(tri);
     }
 
-    // Top-left type badge + customizable indicator dot
+    // Top-left muted type badge (locale-aware uppercase!)
     QFont tagFont = font();
     tagFont.setPointSize(7);
     tagFont.setBold(true);
     p.setFont(tagFont);
-    const auto locTypeBadge = [](WallpaperType t) {
-        switch (t) {
-        case WallpaperType::Video: return L("type.video");
-        case WallpaperType::Web: return L("type.web");
-        case WallpaperType::Scene: return L("type.scene");
-        case WallpaperType::Application: return L("type.app");
-        default: return wallpaperTypeToTr(t);
-        }
-    };
-    const QString typeTxt = locTypeBadge(m_item.type).toUpper();
+    const QString typeTxt = I18n::instance().toUpper(localizedTypeName(m_item.type));
     QFontMetrics tfm(tagFont);
     const int tw = tfm.horizontalAdvance(typeTxt) + 10;
     const QRectF tagRect(r.left() + 6, r.top() + 6, tw, 16);
     p.setPen(Qt::NoPen);
-    p.setBrush(QColor(12, 17, 24, 195));
-    p.drawRoundedRect(tagRect, 3, 3);
+    p.setBrush(QColor(16, 18, 22, 205));
+    p.drawRoundedRect(tagRect, 4, 4);
 
-    QColor tagTextColor(0x7d, 0xd3, 0xfc);
-    if (m_item.type == WallpaperType::Scene) tagTextColor = QColor(0xc4, 0xb5, 0xfd);
-    else if (m_item.type == WallpaperType::Web) tagTextColor = QColor(0x6e, 0xe7, 0xb7);
-    else if (m_item.type == WallpaperType::Application) tagTextColor = QColor(0xfd, 0xba, 0x74);
+    QColor tagTextColor(0xd5, 0xdc, 0xe6);
+    if (m_item.type == WallpaperType::Scene) tagTextColor = QColor(0xa8, 0xc7, 0xfa);
+    else if (m_item.type == WallpaperType::Web) tagTextColor = QColor(0x86, 0xef, 0xac);
+    else if (m_item.type == WallpaperType::Application) tagTextColor = QColor(0xfc, 0xd3, 0x4d);
     p.setPen(tagTextColor);
     p.drawText(tagRect, Qt::AlignCenter, typeTxt);
 
-    // Top-right favorite star / 18+ badge / customizable indicator
+    // Top-right favorite star / 18+ / customizable indicator
     qreal rightX = r.right() - 6;
     if (m_favorite) {
         const QRectF starRect(rightX - 18, r.top() + 6, 18, 16);
         p.setPen(Qt::NoPen);
-        p.setBrush(QColor(12, 17, 24, 200));
-        p.drawRoundedRect(starRect, 3, 3);
+        p.setBrush(QColor(16, 18, 22, 205));
+        p.drawRoundedRect(starRect, 4, 4);
         p.setPen(QColor(0xfb, 0xbf, 0x24));
         p.drawText(starRect, Qt::AlignCenter, QStringLiteral("★"));
         rightX -= 22;
@@ -212,8 +208,8 @@ void WallpaperCard::paintEvent(QPaintEvent *) {
     if (m_item.ageRating == AgeRating::Mature) {
         const QRectF r18Rect(rightX - 24, r.top() + 6, 24, 16);
         p.setPen(Qt::NoPen);
-        p.setBrush(QColor(155, 28, 36, 220));
-        p.drawRoundedRect(r18Rect, 3, 3);
+        p.setBrush(QColor(153, 27, 27, 225));
+        p.drawRoundedRect(r18Rect, 4, 4);
         p.setPen(Qt::white);
         p.drawText(r18Rect, Qt::AlignCenter, QStringLiteral("18+"));
         rightX -= 28;
@@ -221,27 +217,27 @@ void WallpaperCard::paintEvent(QPaintEvent *) {
     if (!m_item.properties.isEmpty()) {
         const QRectF gearRect(rightX - 16, r.top() + 6, 16, 16);
         p.setPen(Qt::NoPen);
-        p.setBrush(QColor(12, 17, 24, 190));
-        p.drawRoundedRect(gearRect, 3, 3);
-        p.setPen(QColor(0x56, 0xd4, 0xee));
+        p.setBrush(QColor(16, 18, 22, 205));
+        p.drawRoundedRect(gearRect, 4, 4);
+        p.setPen(QColor(0x9a, 0xa5, 0xb6));
         p.drawText(gearRect, Qt::AlignCenter, QStringLiteral("⚙"));
     }
 
-    // Smooth animated border glow
+    // Subtle neutral / cobalt selection ring
     p.setClipping(false);
     if (m_selected) {
-        p.setPen(QPen(QColor(0x38, 0xbd, 0xf8), 2.0));
+        p.setPen(QPen(QColor(0x5b, 0x9b, 0xf8), 2.0));
         p.setBrush(Qt::NoBrush);
-        p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 5.0, 5.0);
+        p.drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 6.0, 6.0);
     } else if (m_hoverProg > 0.01) {
-        QColor hoverBorder(0x38, 0xbd, 0xf8, static_cast<int>(70 + 145 * m_hoverProg));
-        p.setPen(QPen(hoverBorder, 1.5));
+        QColor hoverBorder(0x93, 0xc5, 0xfd, static_cast<int>(55 + 125 * m_hoverProg));
+        p.setPen(QPen(hoverBorder, 1.3));
         p.setBrush(Qt::NoBrush);
-        p.drawRoundedRect(r, 5.0, 5.0);
+        p.drawRoundedRect(r, 6.0, 6.0);
     } else {
-        p.setPen(QPen(QColor(0x27, 0x30, 0x3d), 1.0));
+        p.setPen(QPen(QColor(0x26, 0x2a, 0x33), 1.0));
         p.setBrush(Qt::NoBrush);
-        p.drawRoundedRect(r, 5.0, 5.0);
+        p.drawRoundedRect(r, 6.0, 6.0);
     }
 }
 
@@ -294,9 +290,9 @@ void WallpaperCard::mouseDoubleClickEvent(QMouseEvent *event) {
 void WallpaperCard::contextMenuEvent(QContextMenuEvent *event) {
     QMenu menu(this);
     menu.setStyleSheet(QStringLiteral(
-        "QMenu { background:#181e27; border:1px solid #2e3b4e; padding:4px; color:#e2e8f0; }"
-        "QMenu::item { padding:6px 18px; border-radius:3px; }"
-        "QMenu::item:selected { background:#255a85; color:#ffffff; }"
+        "QMenu { background:#1e2128; border:1px solid #2e333e; border-radius:6px; padding:4px; color:#e5e9f0; }"
+        "QMenu::item { padding:6px 18px; border-radius:4px; }"
+        "QMenu::item:selected { background:#2c3548; color:#ffffff; }"
     ));
     auto *applyAct = menu.addAction(L("btn.apply"));
     auto *plAct = menu.addAction(L("pl.add"));

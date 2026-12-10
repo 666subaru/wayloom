@@ -37,6 +37,7 @@ public:
     void refreshLibrary();
     void retranslateUi();
     void openWorkshopTab();
+    void openFavoritesTab() { switchPage(1); }
     bool selectWallpaperById(const QString &id);
     QWidget *inspectorWidget() const { return m_detailScroll ? m_detailScroll->widget() : nullptr; }
     void scrollInspectorToBottom();

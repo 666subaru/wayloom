@@ -39,6 +39,9 @@ public:
     void saveConfig();
 
     void applyAutoHardwarePreset();
+    int fpsForQualityPreset(const QString &preset) const;
+    void applyQualityPreset(const QString &preset);
+    void restartActiveProtonSessions();
 
     BackendMode resolveBackendMode(const WallpaperItem &item, BackendMode requested) const;
     QString resolvePreferredGpuPciId() const;
@@ -66,6 +69,7 @@ public:
 
     void restoreSavedWallpapers();
     QString activeBackendLabel(const QString &screenName) const;
+    QString activeProtonName(const QString &screenName = {}) const;
     WallpaperItem activeWallpaper(const QString &screenName) const;
 
 Q_SIGNALS:

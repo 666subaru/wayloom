@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version string (e.g. 0.3.6)'
+        description: 'Version string (e.g. 0.4.0)'
         required: false
-        default: '0.3.6'
+        default: '0.4.0'
 
 permissions:
   contents: write
@@ -78,7 +78,7 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             VER="${GITHUB_REF_NAME#v}"
           else
-            VER="${{ github.event.inputs.version || '0.3.6' }}"
+            VER="${{ github.event.inputs.version || '0.4.0' }}"
           fi
           echo "RELEASE_VERSION=$VER" >> "$GITHUB_ENV"
           chmod +x scripts/build-appimage.sh
