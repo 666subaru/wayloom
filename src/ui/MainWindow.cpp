@@ -331,9 +331,9 @@ void MainWindow::setupUi() {
     headerLayout->setContentsMargins(10, 0, 10, 0);
     headerLayout->setSpacing(6);
 
-    // Brand Vector Symbol + Name
+    // Brand Mascot Icon + Name
     auto *logoIcon = new QLabel(header);
-    logoIcon->setPixmap(QPixmap(QStringLiteral(":/icons/wayloom.png")).scaled(24, 24, Qt::KeepAspectRatio, Qt::SmoothTransformation));
+    logoIcon->setPixmap(QPixmap(QStringLiteral(":/icons/wayloom.png")).scaled(28, 28, Qt::KeepAspectRatio, Qt::SmoothTransformation));
     auto *brandLbl = new QLabel(QStringLiteral("Wayloom"), header);
     brandLbl->setStyleSheet(QStringLiteral("font-size:14px; font-weight:700; color:#f1f4f9; padding-right:12px; letter-spacing:0.2px;"));
     headerLayout->addWidget(logoIcon);

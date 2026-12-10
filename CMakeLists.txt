@@ -118,4 +118,3 @@ target_compile_options(wayloom PRIVATE
 install(TARGETS wayloom RUNTIME DESTINATION bin)
 install(FILES packaging/wayloom.desktop DESTINATION share/applications)
 install(FILES resources/wayloom-icon.png DESTINATION share/icons/hicolor/256x256/apps RENAME wayloom.png)
-install(FILES resources/wayloom.svg DESTINATION share/icons/hicolor/scalable/apps RENAME wayloom.svg)
