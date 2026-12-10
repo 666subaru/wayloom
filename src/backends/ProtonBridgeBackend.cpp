@@ -1168,9 +1168,9 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
     });
 
     // Write a single-container Windows .bat with an in-container IPC command loop.
-    // Validate paths against batch metacharacters/newlines to prevent .bat injection.
+    // Validate paths against batch metacharacters/newlines (including '!') to prevent .bat injection.
     auto isSafeBatPath = [](const QString &p) -> bool {
-        static const QRegularExpression unsafeRe(QStringLiteral(R"([\r\n"%&|<>^])"));
+        static const QRegularExpression unsafeRe(QStringLiteral(R"([\r\n"%&|<>^!])"));
         return !p.isEmpty() && !unsafeRe.match(p).hasMatch();
     };
     const QString cacheDir = QFileInfo(logFilePath()).absolutePath();
@@ -1190,7 +1190,7 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
             bat.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
             QTextStream ts(&bat);
             ts << "@echo off\r\n";
-            ts << "setlocal EnableDelayedExpansion\r\n";
+            ts << "setlocal DisableDelayedExpansion\r\n";
             if (!colorFixDllPath.isEmpty()) {
                 const QString colorFixWin = ProtonFinder::toWinePath(colorFixDllPath);
                 if (isSafeBatPath(colorFixWin)) {
@@ -2010,10 +2010,11 @@ void ProtonBridgeBackend::flushPendingProperties() {
     }
     // Official Wallpaper Engine CLI requires FLAT JSON wrapped in RAW~(...)~END
     // and -location "<windowTitle>" when targeting a -playInWindow instance.
-    // Sanitize against RAW~ boundary breakout or newlines before writing props file.
+    // Sanitize against RAW~ boundary breakout, newlines, and batch '!' expansion before writing props file.
     QString compactJson = QString::fromUtf8(QJsonDocument(m_flatProps).toJson(QJsonDocument::Compact));
     compactJson.remove(QLatin1Char('\r')).remove(QLatin1Char('\n'));
     compactJson.replace(QStringLiteral(")~END"), QStringLiteral(")\\u007eEND"));
+    compactJson.replace(QLatin1Char('!'), QStringLiteral("\\u0021"));
     const QString rawPayload = QStringLiteral("RAW~(%1)~END").arg(compactJson);
     {
         QFile pf(m_propsTempFile);
@@ -2025,8 +2026,15 @@ void ProtonBridgeBackend::flushPendingProperties() {
         pf.write("\r\n");
     }
 
+    static const QRegularExpression kUnsafeBatPathRe(QStringLiteral(R"([\r\n"%&|<>^!])"));
     const QString weExeWin = ProtonFinder::toWinePath(m_env.wallpaperEngineExe);
     const QString propsWinPath = ProtonFinder::toWinePath(m_propsTempFile);
+    if (weExeWin.isEmpty() || propsWinPath.isEmpty() ||
+        kUnsafeBatPathRe.match(weExeWin).hasMatch() ||
+        kUnsafeBatPathRe.match(propsWinPath).hasMatch()) {
+        appendLog(QStringLiteral("[Wayloom] Rejected unsafe path in flushPendingProperties"), false);
+        return;
+    }
     appendLog(QStringLiteral("[Wayloom] Queued applyProperties (%1): %2").arg(m_windowTitle, rawPayload), false);
     queueBatLines({
         QStringLiteral("for /f \"usebackq delims=\" %%A in (\"%1\") do echo [Wayloom-BAT] Applying: %%A").arg(propsWinPath),
