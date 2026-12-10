@@ -1548,16 +1548,42 @@ void ProtonBridgeBackend::sendControlCommand(const QStringList &weArgs) {
     if (m_env.wallpaperEngineExe.isEmpty() || !m_bridgeProcess || m_stopping) {
         return;
     }
+
+    // Strict allowlist for in-container cmd.exe batch control commands to prevent
+    // batch metacharacter injection (&, |, >, <, ^, !, %, quotes, newlines).
+    static const QSet<QString> kAllowedActions = {
+        QStringLiteral("play"),
+        QStringLiteral("pause"),
+        QStringLiteral("stop"),
+        QStringLiteral("mute"),
+        QStringLiteral("unmute")
+    };
+    static const QRegularExpression kSafeLocationRe(QStringLiteral("^[A-Za-z0-9_-]{1,64}$"));
+    static const QRegularExpression kUnsafeExeRe(QStringLiteral(R"([\r\n"%&|<>^!])"));
+
+    bool valid = false;
+    if (weArgs.size() == 2 &&
+        weArgs[0] == QLatin1String("-control") &&
+        kAllowedActions.contains(weArgs[1])) {
+        valid = true;
+    } else if (weArgs.size() == 4 &&
+               weArgs[0] == QLatin1String("-control") &&
+               kAllowedActions.contains(weArgs[1]) &&
+               weArgs[2] == QLatin1String("-location") &&
+               kSafeLocationRe.match(weArgs[3]).hasMatch()) {
+        valid = true;
+    }
+
     const QString weExeWin = ProtonFinder::toWinePath(m_env.wallpaperEngineExe);
+    if (!valid || weExeWin.isEmpty() || kUnsafeExeRe.match(weExeWin).hasMatch()) {
+        appendLog(QStringLiteral("[Wayloom] Rejected unsafe control command: %1")
+                      .arg(weArgs.join(QLatin1Char(' '))), false);
+        return;
+    }
+
     QString cmdLine = QStringLiteral("\"%1\"").arg(weExeWin);
-    for (QString arg : weArgs) {
-        arg.replace(QLatin1Char('%'), QStringLiteral("%%"));
-        if (arg.contains(QLatin1Char(' ')) || arg.contains(QLatin1Char('"'))) {
-            arg.replace(QLatin1Char('"'), QStringLiteral("\\\""));
-            cmdLine += QStringLiteral(" \"%1\"").arg(arg);
-        } else {
-            cmdLine += QLatin1Char(' ') + arg;
-        }
+    for (const QString &arg : weArgs) {
+        cmdLine += QLatin1Char(' ') + arg;
     }
     appendLog(QStringLiteral("[Wayloom] Queued in-container control command: %1").arg(weArgs.join(QLatin1Char(' '))), false);
     queueBatLines({cmdLine});
