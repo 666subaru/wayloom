@@ -39,19 +39,41 @@ cmake -S "$PROJECT_DIR" -B "$BUILD_DIR" -G Ninja \
 cmake --build "$BUILD_DIR" -j"$(nproc)"
 DESTDIR="$APPDIR" cmake --install "$BUILD_DIR"
 
-# Download linuxdeploy & Qt plugin if not cached
+# Download pinned linuxdeploy & Qt plugin releases and verify SHA256 checksums
+LINUXDEPLOY_VERSION="1-alpha-20251107-1"
+LINUXDEPLOY_SHA256="c20cd71e3a4e3b80c3483cef793cda3f4e990aca14014d23c544ca3ce1270b4d"
+LINUXDEPLOY_QT_VERSION="1-alpha-20250213-1"
+LINUXDEPLOY_QT_SHA256="15106be885c1c48a021198e7e1e9a48ce9d02a86dd0a1848f00bdbf3c1c92724"
+
 LINUXDEPLOY="$TOOLS_DIR/linuxdeploy-x86_64.AppImage"
 LINUXDEPLOY_QT="$TOOLS_DIR/linuxdeploy-plugin-qt-x86_64.AppImage"
-if [[ ! -x "$LINUXDEPLOY" ]]; then
-  curl -fsSL -o "$LINUXDEPLOY" \
-    "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage"
-  chmod +x "$LINUXDEPLOY"
-fi
-if [[ ! -x "$LINUXDEPLOY_QT" ]]; then
-  curl -fsSL -o "$LINUXDEPLOY_QT" \
-    "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage"
-  chmod +x "$LINUXDEPLOY_QT"
-fi
+
+fetch_and_verify() {
+  local dest="$1"
+  local url="$2"
+  local expected_sha="$3"
+  if [[ -f "$dest" ]]; then
+    if ! printf '%s  %s\n' "$expected_sha" "$dest" | sha256sum -c - >/dev/null 2>&1; then
+      echo "WARNING: Cached $dest failed SHA256 verification; re-downloading..." >&2
+      rm -f "$dest"
+    fi
+  fi
+  if [[ ! -f "$dest" ]]; then
+    local tmp="${dest}.tmp"
+    curl -fsSL -o "$tmp" "$url"
+    printf '%s  %s\n' "$expected_sha" "$tmp" | sha256sum -c -
+    mv "$tmp" "$dest"
+  fi
+  chmod +x "$dest"
+}
+
+fetch_and_verify "$LINUXDEPLOY" \
+  "https://github.com/linuxdeploy/linuxdeploy/releases/download/${LINUXDEPLOY_VERSION}/linuxdeploy-x86_64.AppImage" \
+  "$LINUXDEPLOY_SHA256"
+
+fetch_and_verify "$LINUXDEPLOY_QT" \
+  "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/${LINUXDEPLOY_QT_VERSION}/linuxdeploy-plugin-qt-x86_64.AppImage" \
+  "$LINUXDEPLOY_QT_SHA256"
 
 # Bundle Qt6 WebEngine runtime files (linuxdeploy-plugin-qt does not always copy these)
 echo "==> Bundling QtWebEngine runtime & LayerShellQt plugins"
