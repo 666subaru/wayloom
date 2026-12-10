@@ -15,8 +15,9 @@
 
 namespace wayloom {
 
-// Sandboxes local Web wallpapers so they can ONLY read files inside their own directory
-// and cannot exfiltrate local files over network requests.
+// Sandboxes local Web wallpapers so they can only read files inside their own directory
+// and blocks external HTTP/HTTPS/WS/WSS requests (paired with WebRTC UDP disabling and
+// DNS-prefetch restriction in WebEngineBackend & Chromium flags).
 class WallpaperRequestInterceptor : public QWebEngineUrlRequestInterceptor {
 public:
     explicit WallpaperRequestInterceptor(QObject *parent = nullptr)
@@ -60,6 +61,8 @@ WebEngineBackend::WebEngineBackend(QObject *parent)
     , m_profile(new QWebEngineProfile(this)) // Off-the-record ephemeral profile
     , m_interceptor(new WallpaperRequestInterceptor(this))
     , m_view(new QWebEngineView()) {
+    m_profile->setHttpCacheType(QWebEngineProfile::NoCache);
+    m_profile->setPersistentCookiesPolicy(QWebEngineProfile::NoPersistentCookies);
     m_profile->setUrlRequestInterceptor(m_interceptor);
     auto *page = new QWebEnginePage(m_profile, m_view);
     m_view->setPage(page);
@@ -77,6 +80,9 @@ WebEngineBackend::WebEngineBackend(QObject *parent)
     settings->setAttribute(QWebEngineSettings::ShowScrollBars, false);
     settings->setAttribute(QWebEngineSettings::JavascriptCanOpenWindows, false);
     settings->setAttribute(QWebEngineSettings::JavascriptCanAccessClipboard, false);
+    settings->setAttribute(QWebEngineSettings::DnsPrefetchEnabled, false);
+    settings->setAttribute(QWebEngineSettings::HyperlinkAuditingEnabled, false);
+    settings->setAttribute(QWebEngineSettings::WebRTCPublicInterfacesOnly, true);
 
     installWallpaperEngineShim();
 
@@ -123,6 +129,29 @@ void WebEngineBackend::installWallpaperEngineShim() {
     )js"));
 
     m_view->page()->scripts().insert(shim);
+
+    // Disable WebRTC / WebTransport constructors in main frame and subframes as defense-in-depth
+    // alongside Chromium's --force-webrtc-ip-handling-policy=disable_non_proxied_udp flag.
+    QWebEngineScript netHardening;
+    netHardening.setName(QStringLiteral("wayloom_net_hardening"));
+    netHardening.setInjectionPoint(QWebEngineScript::DocumentCreation);
+    netHardening.setWorldId(QWebEngineScript::MainWorld);
+    netHardening.setRunsOnSubFrames(true);
+    netHardening.setSourceCode(QStringLiteral(R"js(
+        (function() {
+            const blocked = function() {
+                throw new DOMException('Disabled by Wayloom wallpaper sandbox', 'SecurityError');
+            };
+            for (const name of ['RTCPeerConnection', 'webkitRTCPeerConnection', 'mozRTCPeerConnection', 'WebTransport']) {
+                try {
+                    Object.defineProperty(window, name, {
+                        value: blocked, writable: false, configurable: false
+                    });
+                } catch (e) {}
+            }
+        })();
+    )js"));
+    m_view->page()->scripts().insert(netHardening);
 }
 
 void WebEngineBackend::dispatchProperties() {

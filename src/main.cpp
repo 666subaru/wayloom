@@ -80,11 +80,18 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    // Enable full GPU acceleration for QtWebEngine (Chromium) and OpenGL
-    if (qEnvironmentVariableIsEmpty("QTWEBENGINE_CHROMIUM_FLAGS")) {
-        qputenv("QTWEBENGINE_CHROMIUM_FLAGS",
-                "--enable-gpu-rasterization --ignore-gpu-blocklist --enable-webgl");
+    // Enable GPU acceleration for QtWebEngine (Chromium) and harden against WebRTC UDP leaks
+    QByteArray chromiumFlags = qgetenv("QTWEBENGINE_CHROMIUM_FLAGS");
+    if (chromiumFlags.isEmpty()) {
+        chromiumFlags = "--enable-gpu-rasterization --ignore-gpu-blocklist --enable-webgl";
     }
+    if (!chromiumFlags.contains("--force-webrtc-ip-handling-policy=")) {
+        chromiumFlags += " --force-webrtc-ip-handling-policy=disable_non_proxied_udp";
+    }
+    if (!chromiumFlags.contains("--enforce-webrtc-ip-permission-check")) {
+        chromiumFlags += " --enforce-webrtc-ip-permission-check";
+    }
+    qputenv("QTWEBENGINE_CHROMIUM_FLAGS", chromiumFlags);
     QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
 
     QSurfaceFormat fmt;
