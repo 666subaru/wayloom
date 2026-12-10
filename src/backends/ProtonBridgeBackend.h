@@ -98,6 +98,7 @@ public:
     static QString isolatedCompatDataPath(const ProtonRuntime &rt);
     static void cleanupIsolatedPrefix(const EnvironmentStatus &env, const QString &preferredProton = {});
     static bool sceneContainsVideoTexture(const QString &wallpaperDir);
+    static QString prepareColorFixedMfMediaEngine(const ProtonRuntime &rt, const QString &compatDir);
 
 Q_SIGNALS:
     void frameCaptured(int width, int height, double nonBlackPercent);

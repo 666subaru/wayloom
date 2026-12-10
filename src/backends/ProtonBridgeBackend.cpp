@@ -418,6 +418,235 @@ bool ProtonBridgeBackend::sceneContainsVideoTexture(const QString &wallpaperDir)
     return false;
 }
 
+QString ProtonBridgeBackend::prepareColorFixedMfMediaEngine(const ProtonRuntime &rt, const QString &compatDir) {
+    // Wine's mfmediaengine.dll has a CopySubresourceRegion fast path inside
+    // media_engine_TransferVideoFrame that copies raw BGRA (DXGI_FORMAT_B8G8R8A8_UNORM)
+    // bytes directly into Wallpaper Engine's RGBA (DXGI_FORMAT_R8G8B8A8_UNORM) target
+    // texture without converting channels, causing blue/lavender skin tones on
+    // embedded video-texture scenes. Bypassing that 6-byte jump falls through to
+    // Wine's own D3D11 shader path (media_engine_transfer_to_d3d11_texture), which
+    // converts B8G8R8A8_UNORM -> R8G8B8A8_UNORM properly in hardware via DXVK.
+    if (rt.dirPath.isEmpty() || compatDir.isEmpty()) {
+        return {};
+    }
+
+    QString srcDll;
+    const QStringList candidates = {
+        rt.dirPath + QStringLiteral("/files/lib/wine/x86_64-windows/mfmediaengine.dll"),
+        rt.dirPath + QStringLiteral("/files/lib64/wine/x86_64-windows/mfmediaengine.dll"),
+        rt.dirPath + QStringLiteral("/dist/lib64/wine/x86_64-windows/mfmediaengine.dll"),
+        rt.dirPath + QStringLiteral("/dist/lib/wine/x86_64-windows/mfmediaengine.dll"),
+    };
+    for (const QString &c : candidates) {
+        if (QFileInfo::exists(c)) {
+            srcDll = c;
+            break;
+        }
+    }
+    if (srcDll.isEmpty()) {
+        return {};
+    }
+
+    const QFileInfo srcInfo(srcDll);
+    const QString stagedDll = compatDir + QStringLiteral("/wayloom_mfmediaengine.dll");
+    const QString stampPath = compatDir + QStringLiteral("/wayloom_mfmediaengine.stamp");
+    const QString expectedStamp = QStringLiteral("v1|%1|%2|%3")
+                                      .arg(srcInfo.canonicalFilePath())
+                                      .arg(srcInfo.size())
+                                      .arg(srcInfo.lastModified().toMSecsSinceEpoch());
+
+    auto syncToPrefixSystem32 = [&](const QString &dllPath) {
+        const QString sys32Dir = compatDir + QStringLiteral("/pfx/drive_c/windows/system32");
+        if (!QDir(sys32Dir).exists()) {
+            return;
+        }
+        const QString target = sys32Dir + QStringLiteral("/mfmediaengine.dll");
+        // Always unlink first so we NEVER follow a Proton symlink into Steam's Proton dir!
+        ::unlink(target.toUtf8().constData());
+        QFile::copy(dllPath, target);
+    };
+
+    if (QFileInfo::exists(stagedDll)) {
+        QFile sf(stampPath);
+        if (sf.open(QIODevice::ReadOnly | QIODevice::Text) &&
+            QString::fromUtf8(sf.readAll()).trimmed() == expectedStamp) {
+            syncToPrefixSystem32(stagedDll);
+            return stagedDll;
+        }
+    }
+
+    QFile inFile(srcDll);
+    if (!inFile.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    QByteArray data = inFile.readAll();
+    inFile.close();
+    if (data.size() < 512 || data[0] != 'M' || data[1] != 'Z') {
+        return {};
+    }
+
+    auto readU16 = [&](int off) -> uint16_t {
+        if (off < 0 || off + 2 > data.size()) return 0;
+        const auto *p = reinterpret_cast<const uint8_t *>(data.constData() + off);
+        return static_cast<uint16_t>(p[0] | (uint16_t(p[1]) << 8));
+    };
+    auto readU32 = [&](int off) -> uint32_t {
+        if (off < 0 || off + 4 > data.size()) return 0;
+        const auto *p = reinterpret_cast<const uint8_t *>(data.constData() + off);
+        return uint32_t(p[0]) | (uint32_t(p[1]) << 8) | (uint32_t(p[2]) << 16) | (uint32_t(p[3]) << 24);
+    };
+
+    const int peOff = static_cast<int>(readU32(0x3c));
+    if (peOff <= 0 || peOff + 24 > data.size() || data.mid(peOff, 4) != QByteArray("PE\0\0", 4)) {
+        return {};
+    }
+    const uint16_t numSections = readU16(peOff + 6);
+    const uint16_t optHdrSize = readU16(peOff + 20);
+    const int secTableOff = peOff + 24 + optHdrSize;
+    if (secTableOff + numSections * 40 > data.size()) {
+        return {};
+    }
+
+    struct PeSection {
+        QByteArray name;
+        uint32_t vaddr = 0;
+        uint32_t vsize = 0;
+        uint32_t rawOff = 0;
+        uint32_t rawSize = 0;
+    };
+    QVector<PeSection> sections;
+    for (int i = 0; i < numSections; ++i) {
+        const int o = secTableOff + i * 40;
+        PeSection s;
+        s.name = data.mid(o, 8);
+        s.vsize = readU32(o + 8);
+        s.vaddr = readU32(o + 12);
+        s.rawSize = readU32(o + 16);
+        s.rawOff = readU32(o + 20);
+        sections.append(s);
+    }
+
+    auto fileOffToRva = [&](int foff) -> int64_t {
+        for (const auto &s : sections) {
+            if (foff >= static_cast<int>(s.rawOff) && foff < static_cast<int>(s.rawOff + s.rawSize)) {
+                return static_cast<int64_t>(s.vaddr) + (foff - static_cast<int>(s.rawOff));
+            }
+        }
+        return -1;
+    };
+
+    // Locate IID_ID3D11Texture2D = {6f15aaf2-d208-4e89-9ab4-489535d34f9c}
+    static const uint8_t kIidD3D11Tex2D[16] = {
+        0xf2, 0xaa, 0x15, 0x6f, 0x08, 0xd2, 0x89, 0x4e,
+        0x9a, 0xb4, 0x48, 0x95, 0x35, 0xd3, 0x4f, 0x9c
+    };
+    const int iidFileOff = data.indexOf(QByteArray(reinterpret_cast<const char *>(kIidD3D11Tex2D), 16));
+    if (iidFileOff < 0) {
+        return {};
+    }
+    const int64_t iidRva = fileOffToRva(iidFileOff);
+    if (iidRva < 0) {
+        return {};
+    }
+
+    // Find the unique CopySubresourceRegion fast-path jump in media_engine_TransferVideoFrame
+    QVector<int> patchOffsets;
+    const auto *raw = reinterpret_cast<const uint8_t *>(data.constData());
+    for (const auto &s : sections) {
+        if (!s.name.startsWith(".text")) {
+            continue;
+        }
+        const int start = static_cast<int>(s.rawOff);
+        const int end = qMin<int>(data.size() - 64, static_cast<int>(s.rawOff + s.rawSize) - 64);
+        for (int i = start; i < end; ++i) {
+            // lea disp32(%rip), %rdx  -> 48 8d 15 <disp32>
+            if (raw[i] == 0x48 && raw[i + 1] == 0x8d && raw[i + 2] == 0x15) {
+                const int32_t disp = static_cast<int32_t>(readU32(i + 3));
+                const int64_t nextRva = static_cast<int64_t>(s.vaddr) + (i + 7 - start);
+                if (nextRva + disp != iidRva) {
+                    continue;
+                }
+                // Expect QueryInterface call *(%rax) (ff 10) right after lea
+                int qiCall = -1;
+                for (int k = i + 7; k <= i + 12 && k + 2 <= end; ++k) {
+                    if (raw[k] == 0xff && raw[k + 1] == 0x10) {
+                        qiCall = k;
+                        break;
+                    }
+                }
+                if (qiCall < 0) {
+                    continue;
+                }
+                // Within next 48 bytes, look for: mov 0x150(base), reg ; test reg, reg ; je rel32
+                for (int k = qiCall + 2; k < qiCall + 48 && k + 14 <= end; ++k) {
+                    if (raw[k] == 0x50 && raw[k + 1] == 0x01 && raw[k + 2] == 0x00 && raw[k + 3] == 0x00 &&
+                        raw[k + 4] == 0x85 && (raw[k + 5] == 0xc0 || raw[k + 5] == 0xd2 || raw[k + 5] == 0xc9) &&
+                        raw[k + 6] == 0x0f && raw[k + 7] == 0x84) {
+                        const int32_t jeDisp = static_cast<int32_t>(readU32(k + 8));
+                        if (jeDisp >= 0x80 && jeDisp <= 0x2000) {
+                            // Confirm call rel32 (media_engine_transfer_to_d3d11_texture) follows within 48 bytes
+                            bool hasCall = false;
+                            for (int c = k + 12; c < k + 56 && c + 5 <= end; ++c) {
+                                if (raw[c] == 0xe8) {
+                                    hasCall = true;
+                                    break;
+                                }
+                            }
+                            if (hasCall) {
+                                patchOffsets.append(k + 6);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (patchOffsets.size() != 1) {
+        return {};
+    }
+
+    // 1) NOP out the 6-byte fast-path jump (0f 84 <rel32>)
+    const int jeOff = patchOffsets.first();
+    for (int j = 0; j < 6; ++j) {
+        data[jeOff + j] = static_cast<char>(0x90);
+    }
+
+    // 2) Clear Wine's DOS-stub builtin marker so WINEDLLOVERRIDES="mfmediaengine=n" loads this isolated copy
+    const QByteArray wineSig("Wine builtin DLL");
+    const int sigOff = data.indexOf(wineSig);
+    if (sigOff < 0 || sigOff > 256) {
+        return {};
+    }
+    data.replace(sigOff, wineSig.size(), QByteArray("Wayloom colorfix"));
+
+    const QString tmpDll = stagedDll + QStringLiteral(".tmp");
+    QFile outFile(tmpDll);
+    if (!outFile.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+        return {};
+    }
+    const qint64 written = outFile.write(data);
+    outFile.close();
+    if (written != data.size()) {
+        QFile::remove(tmpDll);
+        return {};
+    }
+    ::unlink(stagedDll.toUtf8().constData());
+    if (!QFile::rename(tmpDll, stagedDll)) {
+        QFile::remove(tmpDll);
+        return {};
+    }
+
+    QFile sf(stampPath);
+    if (sf.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
+        sf.write(expectedStamp.toUtf8());
+        sf.write("\n");
+    }
+
+    syncToPrefixSystem32(stagedDll);
+    return stagedDll;
+}
+
 void ProtonBridgeBackend::cleanupIsolatedPrefix(const EnvironmentStatus &env, const QString &preferredProton) {
     const QString compatDir = isolatedCompatDataPath();
     const QString pfxDir = compatDir + QStringLiteral("/pfx");
@@ -824,6 +1053,12 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
     QFile::remove(m_cmdQueueFile);
     QFile::remove(m_propsTempFile);
 
+    // Prepare isolated mfmediaengine.dll BGRA->RGBA color-fix patch for Wine <= 10 runtimes
+    QString colorFixDllPath;
+    if (!m_disableWineDmo && rt.isVideoTextureSafe()) {
+        colorFixDllPath = prepareColorFixedMfMediaEngine(rt, compatDir);
+    }
+
     {
         QFile f(logFilePath());
         const QIODevice::OpenMode mode = appendLogFile
@@ -838,6 +1073,9 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
                << ", SLR=" << (rt.requiresSlr ? "yes" : "no") << ")\n";
             if (!m_forcedRuntimeScript.isEmpty()) {
                 ts << "Strategy  : Auto-selected compatible runtime for embedded video-texture scene\n";
+            }
+            if (!colorFixDllPath.isEmpty()) {
+                ts << "ColorFix  : Enabled (mfmediaengine D3D11 shader path — fixes BGRA/RGBA channel swap)\n";
             }
             if (m_disableWineDmo) {
                 ts << "SafeMode  : WINEDLLOVERRIDES+=winedmo=d (Wine 11 crash guard)\n";
@@ -873,12 +1111,19 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
     procEnv.insert(QStringLiteral("WINEPREFIX"), compatDir + QStringLiteral("/pfx"));
     procEnv.insert(QStringLiteral("WINEFSYNC"), QStringLiteral("1"));
     procEnv.insert(QStringLiteral("PROTON_NO_XIM"), QStringLiteral("1"));
+    QStringList dllOverrides;
+    const QString existingOverrides = procEnv.value(QStringLiteral("WINEDLLOVERRIDES"));
+    if (!existingOverrides.isEmpty()) {
+        dllOverrides << existingOverrides;
+    }
+    if (!colorFixDllPath.isEmpty()) {
+        dllOverrides << QStringLiteral("mfmediaengine=n");
+    }
     if (m_disableWineDmo) {
-        const QString existing = procEnv.value(QStringLiteral("WINEDLLOVERRIDES"));
-        const QString merged = existing.isEmpty()
-            ? QStringLiteral("winedmo=d")
-            : (existing + QStringLiteral(";winedmo=d"));
-        procEnv.insert(QStringLiteral("WINEDLLOVERRIDES"), merged);
+        dllOverrides << QStringLiteral("winedmo=d");
+    }
+    if (!dllOverrides.isEmpty()) {
+        procEnv.insert(QStringLiteral("WINEDLLOVERRIDES"), dllOverrides.join(QLatin1Char(';')));
     }
     procEnv.insert(QStringLiteral("WE_DIR"), weDir);
     procEnv.insert(QStringLiteral("WE_EXE"), m_env.wallpaperEngineExe);
@@ -935,6 +1180,14 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
             QTextStream ts(&bat);
             ts << "@echo off\r\n";
             ts << "setlocal EnableDelayedExpansion\r\n";
+            if (!colorFixDllPath.isEmpty()) {
+                const QString colorFixWin = ProtonFinder::toWinePath(colorFixDllPath);
+                if (isSafeBatPath(colorFixWin)) {
+                    // Always unlink Proton's symlink first before copying into isolated system32
+                    ts << "del /f /q \"C:\\windows\\system32\\mfmediaengine.dll\" >nul 2>&1\r\n";
+                    ts << "copy /y \"" << colorFixWin << "\" \"C:\\windows\\system32\\mfmediaengine.dll\" >nul 2>&1\r\n";
+                }
+            }
             ts << "start \"\" \"" << weExeWin << "\" -nobrowse\r\n";
             ts << "ping -n 4 127.0.0.1 >nul\r\n";
             ts << "\"" << weExeWin << "\" -control openWallpaper -file \"" << m_currentTargetFile
