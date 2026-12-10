@@ -80,17 +80,20 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    // Enable GPU acceleration for QtWebEngine (Chromium) and harden against WebRTC UDP leaks
+    // Enable GPU acceleration for QtWebEngine (Chromium) and completely blackhole all network
+    // egress at the Chromium engine layer (QtWebEngine is used strictly for local file:// web
+    // wallpapers; Workshop uses QNetworkAccessManager). Routing all TCP (including loopback via
+    // <-loopback>) through an unresolvable SOCKS5 proxy + MAP * ~NOTFOUND + disable_non_proxied_udp
+    // blocks HTTP/HTTPS/WS/WSS/DNS/STUN/TURN-UDP/TURN-TCP even from synchronous dynamic iframes.
     QByteArray chromiumFlags = qgetenv("QTWEBENGINE_CHROMIUM_FLAGS");
     if (chromiumFlags.isEmpty()) {
         chromiumFlags = "--enable-gpu-rasterization --ignore-gpu-blocklist --enable-webgl";
     }
-    if (!chromiumFlags.contains("--force-webrtc-ip-handling-policy=")) {
-        chromiumFlags += " --force-webrtc-ip-handling-policy=disable_non_proxied_udp";
-    }
-    if (!chromiumFlags.contains("--enforce-webrtc-ip-permission-check")) {
-        chromiumFlags += " --enforce-webrtc-ip-permission-check";
-    }
+    chromiumFlags += " --force-webrtc-ip-handling-policy=disable_non_proxied_udp";
+    chromiumFlags += " --enforce-webrtc-ip-permission-check";
+    chromiumFlags += " --proxy-server=socks5://wayloom-blocked.invalid:1";
+    chromiumFlags += " --proxy-bypass-list=<-loopback>";
+    chromiumFlags += " --host-resolver-rules=\"MAP * ~NOTFOUND\"";
     qputenv("QTWEBENGINE_CHROMIUM_FLAGS", chromiumFlags);
     QCoreApplication::setAttribute(Qt::AA_ShareOpenGLContexts);
 

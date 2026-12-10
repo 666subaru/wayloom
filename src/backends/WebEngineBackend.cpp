@@ -15,9 +15,11 @@
 
 namespace wayloom {
 
-// Sandboxes local Web wallpapers so they can only read files inside their own directory
-// and blocks external HTTP/HTTPS/WS/WSS requests (paired with WebRTC UDP disabling and
-// DNS-prefetch restriction in WebEngineBackend & Chromium flags).
+// Sandboxes local Web wallpapers so they can only read files inside their own directory.
+// External network egress (HTTP/HTTPS/WS/WSS/DNS/STUN/TURN-UDP/TURN-TCP, including from
+// synchronous dynamic iframes) is blocked at the Chromium engine layer via dead-proxy +
+// host-resolver-rules + disable_non_proxied_udp in main.cpp, with this interceptor and
+// DocumentCreation hardening acting as defense-in-depth.
 class WallpaperRequestInterceptor : public QWebEngineUrlRequestInterceptor {
 public:
     explicit WallpaperRequestInterceptor(QObject *parent = nullptr)
