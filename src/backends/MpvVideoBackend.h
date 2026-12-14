@@ -24,6 +24,7 @@ public:
     void setFpsLimit(int fps);
     void setPlaybackSpeed(double speed);
     void setFlipHorizontal(bool flip);
+    void setUvCrop(const QRectF &crop);
 
 Q_SIGNALS:
     void mpvError(const QString &msg);
@@ -46,6 +47,8 @@ private:
     QString m_pendingFile;
     bool m_glInitialized = false;
     ScaleMode m_scaleMode = ScaleMode::Fill;
+    bool m_flipHorizontal = false;
+    QRectF m_uvCrop{0.0, 0.0, 1.0, 1.0};
     int m_volume = 0;
     bool m_muted = true;
     bool m_paused = false;
@@ -70,6 +73,7 @@ public:
     void setFpsLimit(int fps) override;
     void setPlaybackSpeed(double speed) override;
     void setFlipHorizontal(bool flip) override;
+    void setUvCrop(const QRectF &crop) override;
 
 private:
     MpvGlWidget *m_widget = nullptr;

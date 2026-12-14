@@ -223,9 +223,32 @@ void MpvGlWidget::setPlaybackSpeed(double speed) {
 }
 
 void MpvGlWidget::setFlipHorizontal(bool flip) {
-    if (m_mpv) {
-        mpv_set_option_string(m_mpv, "vf", flip ? "hflip" : "");
+    m_flipHorizontal = flip;
+    setUvCrop(m_uvCrop);
+}
+
+void MpvGlWidget::setUvCrop(const QRectF &crop) {
+    m_uvCrop = (crop.isValid() && crop.width() > 0.01 && crop.height() > 0.01)
+        ? crop
+        : QRectF(0.0, 0.0, 1.0, 1.0);
+    if (!m_mpv) {
+        return;
     }
+    QStringList filters;
+    const bool hasSubCrop = (m_uvCrop.x() > 0.001 || m_uvCrop.y() > 0.001 ||
+                             m_uvCrop.width() < 0.999 || m_uvCrop.height() < 0.999);
+    if (hasSubCrop) {
+        filters << QStringLiteral("crop=iw*%1:ih*%2:iw*%3:ih*%4")
+                       .arg(m_uvCrop.width(), 0, 'f', 5)
+                       .arg(m_uvCrop.height(), 0, 'f', 5)
+                       .arg(m_uvCrop.left(), 0, 'f', 5)
+                       .arg(m_uvCrop.top(), 0, 'f', 5);
+    }
+    if (m_flipHorizontal) {
+        filters << QStringLiteral("hflip");
+    }
+    const QByteArray vf = filters.join(QLatin1Char(',')).toUtf8();
+    mpv_set_option_string(m_mpv, "vf", vf.constData());
 }
 
 // --- MpvVideoBackend ---
@@ -294,6 +317,12 @@ void MpvVideoBackend::setPlaybackSpeed(double speed) {
 void MpvVideoBackend::setFlipHorizontal(bool flip) {
     if (m_widget) {
         m_widget->setFlipHorizontal(flip);
+    }
+}
+
+void MpvVideoBackend::setUvCrop(const QRectF &crop) {
+    if (m_widget) {
+        m_widget->setUvCrop(crop);
     }
 }
 

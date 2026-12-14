@@ -146,6 +146,15 @@ void ProtonGlCanvas::setFlipHorizontal(bool flip) {
     update();
 }
 
+void ProtonGlCanvas::setUvCrop(const QRectF &crop) {
+    if (crop.isValid() && crop.width() > 0.01 && crop.height() > 0.01) {
+        m_uvCrop = crop;
+    } else {
+        m_uvCrop = QRectF(0.0, 0.0, 1.0, 1.0);
+    }
+    update();
+}
+
 void ProtonGlCanvas::setOverlayMessage(const QString &msg) {
     {
         QMutexLocker lock(&m_mutex);
@@ -215,26 +224,37 @@ void ProtonGlCanvas::paintGL() {
     }
 
     if (hasTexture && m_shader && m_shader->isLinked()) {
+        const bool hasSubCrop = (m_uvCrop.x() > 0.001 || m_uvCrop.y() > 0.001 ||
+                                 m_uvCrop.width() < 0.999 || m_uvCrop.height() < 0.999);
         const float wAspect = static_cast<float>(qMax(1, width())) / static_cast<float>(qMax(1, height()));
-        const float fAspect = static_cast<float>(fw) / static_cast<float>(qMax(1, fh));
+        const float effFw = static_cast<float>(fw) * static_cast<float>(m_uvCrop.width());
+        const float effFh = static_cast<float>(qMax(1, fh)) * static_cast<float>(m_uvCrop.height());
+        const float fAspect = effFw / qMax(1.0f, effFh);
 
         float sx = 1.0f, sy = 1.0f;
-        if (m_scaleMode == ScaleMode::Fit) {
-            if (fAspect > wAspect) sy = wAspect / fAspect;
-            else sx = fAspect / wAspect;
-        } else if (m_scaleMode == ScaleMode::Fill) {
-            if (fAspect > wAspect) sx = fAspect / wAspect;
-            else sy = wAspect / fAspect;
+        if (!hasSubCrop) {
+            if (m_scaleMode == ScaleMode::Fit) {
+                if (fAspect > wAspect) sy = wAspect / fAspect;
+                else sx = fAspect / wAspect;
+            } else if (m_scaleMode == ScaleMode::Fill) {
+                if (fAspect > wAspect) sx = fAspect / wAspect;
+                else sy = wAspect / fAspect;
+            }
         }
 
-        const float u0 = m_flipHorizontal ? 1.0f : 0.0f;
-        const float u1 = m_flipHorizontal ? 0.0f : 1.0f;
+        float u0 = static_cast<float>(m_uvCrop.left());
+        float u1 = static_cast<float>(m_uvCrop.right());
+        const float v0 = static_cast<float>(m_uvCrop.top());
+        const float v1 = static_cast<float>(m_uvCrop.bottom());
+        if (m_flipHorizontal) {
+            std::swap(u0, u1);
+        }
 
         const GLfloat verts[] = {
-            -sx, -sy, u0, 1.0f,
-             sx, -sy, u1, 1.0f,
-            -sx,  sy, u0, 0.0f,
-             sx,  sy, u1, 0.0f
+            -sx, -sy, u0, v1,
+             sx, -sy, u1, v1,
+            -sx,  sy, u0, v0,
+             sx,  sy, u1, v0
         };
 
         m_shader->bind();
@@ -291,7 +311,7 @@ QString ProtonBridgeBackend::isolatedCompatDataPath() {
     return dataDir;
 }
 
-QString ProtonBridgeBackend::isolatedCompatDataPath(const ProtonRuntime &rt) {
+QString ProtonBridgeBackend::isolatedCompatDataPath(const ProtonRuntime &rt, const QString &screenSlug) {
     const QString base = isolatedCompatDataPath();
     const QString l = rt.name.toLower();
     QString family = QStringLiteral("proton");
@@ -306,9 +326,16 @@ QString ProtonBridgeBackend::isolatedCompatDataPath(const ProtonRuntime &rt) {
     } else if (l.contains(QStringLiteral("hotfix"))) {
         family = QStringLiteral("hotfix");
     }
-    const QString slug = (rt.majorVersion > 0)
+    QString slug = (rt.majorVersion > 0)
         ? QStringLiteral("%1-v%2").arg(family).arg(rt.majorVersion)
         : family;
+    if (!screenSlug.isEmpty()) {
+        QString cleanScr = screenSlug;
+        cleanScr.replace(QRegularExpression(QStringLiteral("[^A-Za-z0-9_-]")), QStringLiteral("_"));
+        if (!cleanScr.isEmpty()) {
+            slug += QStringLiteral("__") + cleanScr;
+        }
+    }
     const QString subDir = base + QLatin1Char('/') + slug;
     QDir().mkpath(subDir);
     ::chmod(subDir.toUtf8().constData(), 0700);
@@ -647,11 +674,13 @@ QString ProtonBridgeBackend::prepareColorFixedMfMediaEngine(const ProtonRuntime 
     return stagedDll;
 }
 
-void ProtonBridgeBackend::cleanupIsolatedPrefix(const EnvironmentStatus &env, const QString &preferredProton) {
-    const QString compatDir = isolatedCompatDataPath();
+void ProtonBridgeBackend::cleanupIsolatedPrefix(const EnvironmentStatus &env,
+                                                const QString &preferredProton,
+                                                const QString &targetCompatDir) {
+    const QString compatDir = targetCompatDir.isEmpty() ? isolatedCompatDataPath() : targetCompatDir;
     const QString pfxDir = compatDir + QStringLiteral("/pfx");
 
-    // 1) Ask wineserver for our isolated prefixes (legacy + per-runtime subdirs) to shut down cleanly first
+    // 1) Ask wineserver inside THIS prefix (never sibling monitors' prefixes) to shut down cleanly
     QString wineserverBin;
     for (const ProtonRuntime &rt : env.protonRuntimes) {
         if (!preferredProton.isEmpty() &&
@@ -676,12 +705,14 @@ void ProtonBridgeBackend::cleanupIsolatedPrefix(const EnvironmentStatus &env, co
         if (QDir(pfxDir).exists()) {
             pfxTargets.append(pfxDir);
         }
-        QDir baseDir(compatDir);
-        const QFileInfoList subdirs = baseDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
-        for (const QFileInfo &sub : subdirs) {
-            const QString subPfx = sub.absoluteFilePath() + QStringLiteral("/pfx");
-            if (QDir(subPfx).exists()) {
-                pfxTargets.append(subPfx);
+        if (targetCompatDir.isEmpty()) {
+            QDir baseDir(compatDir);
+            const QFileInfoList subdirs = baseDir.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot);
+            for (const QFileInfo &sub : subdirs) {
+                const QString subPfx = sub.absoluteFilePath() + QStringLiteral("/pfx");
+                if (QDir(subPfx).exists()) {
+                    pfxTargets.append(subPfx);
+                }
             }
         }
         for (const QString &targetPfx : pfxTargets) {
@@ -697,11 +728,14 @@ void ProtonBridgeBackend::cleanupIsolatedPrefix(const EnvironmentStatus &env, co
         }
     }
 
-    // 2) Surgically terminate any lingering bwrap/proton/wineserver/wallpaper64 processes
-    //    that belong EXCLUSIVELY to Wayloom's isolated prefix tree (never touching Steam's own WE).
+    // 2) Surgically terminate ONLY processes belonging to THIS exact compatDir
+    //    (null-terminated match prevents eDP-1 from killing DP-2 or vice versa).
     const pid_t selfPid = ::getpid();
-    const QByteArray compatMarker = QByteArray("STEAM_COMPAT_DATA_PATH=") + compatDir.toUtf8();
-    const QByteArray pfxMarker = QByteArray("WINEPREFIX=") + compatDir.toUtf8();
+    const QByteArray compatExact = QByteArray("STEAM_COMPAT_DATA_PATH=") + compatDir.toUtf8() + '\0';
+    const QByteArray pfxExact = QByteArray("WINEPREFIX=") + pfxDir.toUtf8() + '\0';
+    const QByteArray compatPrefix = QByteArray("STEAM_COMPAT_DATA_PATH=") + compatDir.toUtf8();
+    const QByteArray pfxPrefix = QByteArray("WINEPREFIX=") + compatDir.toUtf8();
+    const bool exactOnly = !targetCompatDir.isEmpty();
 
     auto findStalePids = [&]() {
         QVector<pid_t> pids;
@@ -718,7 +752,10 @@ void ProtonBridgeBackend::cleanupIsolatedPrefix(const EnvironmentStatus &env, co
                 continue;
             }
             const QByteArray raw = envFile.readAll();
-            if (raw.contains(compatMarker) || raw.contains(pfxMarker)) {
+            const bool matched = exactOnly
+                ? (raw.contains(compatExact) || raw.contains(pfxExact))
+                : (raw.contains(compatPrefix) || raw.contains(pfxPrefix));
+            if (matched) {
                 pids.append(pid);
             }
         }
@@ -871,17 +908,28 @@ QSet<QString> ProtonBridgeBackend::listX11Displays() const {
     return displays;
 }
 
+namespace {
+QMutex g_claimedPwNodesMutex;
+QSet<quint32> g_claimedPwNodes;
+} // namespace
+
 void ProtonBridgeBackend::attachPipeWireNode(quint32 nodeId) {
     if (nodeId == 0 || m_pipewireNodeId != 0 || m_stopping) {
         return;
     }
+    {
+        QMutexLocker lock(&g_claimedPwNodesMutex);
+        g_claimedPwNodes.insert(nodeId);
+    }
     m_pipewireNodeId = nodeId;
-    appendLog(QStringLiteral("[Wayloom] Attaching PipeWire capture to gamescope node ID %1\n").arg(nodeId), false);
+    appendLog(QStringLiteral("[Wayloom][%1] Attaching PipeWire capture to gamescope node ID %2\n")
+                  .arg(m_screenName).arg(nodeId), false);
     if (m_pwCapturer.startNode(nodeId)) {
         m_displayPollTimer->stop();
         m_canvas->setOverlayMessage(
             QStringLiteral("PipeWire akışı bağlandı (node %1) — Wallpaper Engine kareleri bekleniyor...").arg(nodeId));
-        Q_EMIT statusMessage(QStringLiteral("Proton Köprüsü PipeWire akışına bağlandı (node %1)").arg(nodeId));
+        Q_EMIT statusMessage(QStringLiteral("[%1] Proton Köprüsü PipeWire akışına bağlandı (node %2)")
+                                 .arg(m_screenName).arg(nodeId));
     }
 }
 
@@ -900,6 +948,11 @@ quint32 ProtonBridgeBackend::queryGamescopePipeWireNode() const {
     const QJsonDocument doc = QJsonDocument::fromJson(proc.readAllStandardOutput());
     if (!doc.isArray()) {
         return 0;
+    }
+    QSet<quint32> claimedCopy;
+    {
+        QMutexLocker lock(&g_claimedPwNodesMutex);
+        claimedCopy = g_claimedPwNodes;
     }
     quint32 bestId = 0;
     for (const QJsonValue &val : doc.array()) {
@@ -920,7 +973,7 @@ quint32 ProtonBridgeBackend::queryGamescopePipeWireNode() const {
                                  mediaName.contains(QStringLiteral("gamescope"), Qt::CaseInsensitive);
         if (isVideo && isGamescope) {
             const quint32 id = static_cast<quint32>(obj.value(QStringLiteral("id")).toInt(0));
-            if (id > bestId) {
+            if (id > bestId && !claimedCopy.contains(id)) {
                 bestId = id;
             }
         }
@@ -1052,10 +1105,10 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
 
     m_activeRuntime = rt;
 
-    // Ensure no orphaned wineserver/pressure-vessel from a previous session blocks our isolated prefix
-    cleanupIsolatedPrefix(m_env, rt.protonScript);
-
-    const QString compatDir = isolatedCompatDataPath(rt);
+    // Isolate Wine compat prefix per (Proton family/major, monitor) so multi-monitor Scene
+    // wallpapers run simultaneously without killing each other's wineserver or wallpaper64.exe!
+    const QString compatDir = isolatedCompatDataPath(rt, m_screenName);
+    cleanupIsolatedPrefix(m_env, rt.protonScript, compatDir);
     m_activeCompatDir = compatDir;
     const QString weDir = QFileInfo(m_env.wallpaperEngineExe).absolutePath();
     m_activeWeDir = weDir;
@@ -1102,6 +1155,7 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
     m_pipewireNodeId = 0;
     m_receivedFrames = 0;
     m_visibleFrames = 0;
+    m_lastMutedLogState = -1;
 
     const QString linuxTarget = !m_currentItem.projectJsonPath.isEmpty()
         ? m_currentItem.projectJsonPath
@@ -1298,7 +1352,7 @@ CapturedFrame ProtonBridgeBackend::latestFrameSnapshot() const {
 }
 
 void ProtonBridgeBackend::onFrameWatchdog() {
-    if (m_stopping || m_visibleFrames > 0) {
+    if (m_stopping || m_visibleFrames > 0 || (m_paused && !m_frozenPids.isEmpty())) {
         return;
     }
     const QString diag = QStringLiteral(
@@ -1374,7 +1428,9 @@ void ProtonBridgeBackend::onCrashWatchTick() {
 }
 
 void ProtonBridgeBackend::handleCapturedFrame(const CapturedFrame &frame) {
-    if (m_paused || !frame.valid()) {
+    // Allow startup frames through until at least one visible frame is painted even if
+    // fullscreen pause kicked in immediately during boot; freeze happens right after.
+    if ((m_paused && m_visibleFrames > 0) || !frame.valid()) {
         return;
     }
 
@@ -1415,9 +1471,25 @@ void ProtonBridgeBackend::handleCapturedFrame(const CapturedFrame &frame) {
         ++m_visibleFrames;
         if (m_visibleFrames == 1) {
             m_frameWatchdogTimer->stop();
-            appendLog(QStringLiteral("[Wayloom] First visible Wallpaper Engine frame rendered! (%1x%2, non-black=%3%)")
-                          .arg(frame.width).arg(frame.height).arg(pct, 0, 'f', 1), false);
-            Q_EMIT statusMessage(QStringLiteral("Proton Köprüsü aktif (%1x%2)").arg(frame.width).arg(frame.height));
+            appendLog(QStringLiteral("[Wayloom][%1] First visible Wallpaper Engine frame rendered! (%2x%3, non-black=%4%)")
+                          .arg(m_screenName).arg(frame.width).arg(frame.height).arg(pct, 0, 'f', 1), false);
+            Q_EMIT statusMessage(QStringLiteral("[%1] Proton Köprüsü aktif (%2x%3)")
+                                     .arg(m_screenName).arg(frame.width).arg(frame.height));
+            // If fullscreen pause was requested during startup, now that the desktop has a real
+            // visible frame painted, pause and freeze cleanly after a brief settle window.
+            if (m_paused && !m_stopping && m_bridgeProcess) {
+                QTimer::singleShot(1200, this, [this]() {
+                    if (m_paused && !m_stopping && m_bridgeProcess && m_frozenPids.isEmpty()) {
+                        sendControlCommand({QStringLiteral("-control"), QStringLiteral("pause"),
+                                            QStringLiteral("-location"), m_windowTitle});
+                        sendControlCommand({QStringLiteral("-control"), QStringLiteral("pause")});
+                        if (m_captureTimer && m_captureTimer->isActive()) {
+                            m_captureTimer->stop();
+                        }
+                        m_freezeTimer->start();
+                    }
+                });
+            }
         }
     }
 
@@ -1429,6 +1501,7 @@ void ProtonBridgeBackend::handleCapturedFrame(const CapturedFrame &frame) {
         m_lastSnapshot = frame;
     }
 
+    Q_EMIT frameUpdated(frame, clearOverlay);
     Q_EMIT frameCaptured(frame.width, frame.height, pct);
 }
 
@@ -1636,8 +1709,14 @@ void ProtonBridgeBackend::stopBridgeRuntimeOnly() {
         m_bridgeProcess->deleteLater();
         m_bridgeProcess = nullptr;
     }
-    if (hadBridge) {
-        cleanupIsolatedPrefix(m_env, m_activeRuntime.protonScript.isEmpty() ? m_preferredProton : m_activeRuntime.protonScript);
+    if (hadBridge && !m_activeCompatDir.isEmpty()) {
+        cleanupIsolatedPrefix(m_env,
+                              m_activeRuntime.protonScript.isEmpty() ? m_preferredProton : m_activeRuntime.protonScript,
+                              m_activeCompatDir);
+    }
+    if (m_pipewireNodeId != 0) {
+        QMutexLocker lock(&g_claimedPwNodesMutex);
+        g_claimedPwNodes.remove(m_pipewireNodeId);
     }
     m_activeDisplay.clear();
     m_pipewireNodeId = 0;
@@ -1783,9 +1862,14 @@ void ProtonBridgeBackend::setBridgeAudioStreamsMuted(bool mute) {
                         }
                     }
                     if (touched > 0) {
-                        appendLog(QStringLiteral("[Wayloom] PipeWire audio %1 on %2 stream(s)")
-                                      .arg(mute ? QStringLiteral("muted") : QStringLiteral("unmuted"))
-                                      .arg(touched), false);
+                        const int newState = mute ? 1 : 0;
+                        if (m_lastMutedLogState != newState) {
+                            m_lastMutedLogState = newState;
+                            appendLog(QStringLiteral("[Wayloom][%1] PipeWire audio %2 on %3 stream(s)")
+                                          .arg(m_screenName,
+                                               mute ? QStringLiteral("muted") : QStringLiteral("unmuted"))
+                                          .arg(touched), false);
+                        }
                     }
                 }
             }
@@ -1844,7 +1928,7 @@ void ProtonBridgeBackend::setBridgeAudioStreamsMuted(bool mute) {
 }
 
 void ProtonBridgeBackend::onFreezeTimer() {
-    if (m_paused && !m_stopping && m_bridgeProcess) {
+    if (m_paused && !m_stopping && m_bridgeProcess && m_visibleFrames > 0) {
         freezeWallpaperProcesses(true);
     }
 }
@@ -1856,7 +1940,7 @@ void ProtonBridgeBackend::onAudioGuardTick() {
     }
     if (m_paused || m_muted) {
         setBridgeAudioStreamsMuted(true);
-        if (m_paused && m_frozenPids.isEmpty() && !m_freezeTimer->isActive()) {
+        if (m_paused && m_visibleFrames > 0 && m_frozenPids.isEmpty() && !m_freezeTimer->isActive()) {
             freezeWallpaperProcesses(true);
         }
     } else {
@@ -1873,6 +1957,14 @@ void ProtonBridgeBackend::setPaused(bool paused) {
         // 1) Silence all PipeWire/PulseAudio audio streams immediately (<10ms)
         setBridgeAudioStreamsMuted(true);
         m_audioGuardTimer->start();
+
+        // If the scene has not painted its first visible frame yet, keep audio muted but let
+        // Proton/wallpaper64.exe finish initializing before pausing/freezing with SIGSTOP.
+        if (m_visibleFrames <= 0) {
+            appendLog(QStringLiteral("[Wayloom][%1] Deferring pause/SIGSTOP until first visible frame renders (audio muted)")
+                          .arg(m_screenName), false);
+            return;
+        }
 
         // 2) Send Wallpaper Engine pause commands (both -location for -playInWindow and global)
         if (m_bridgeProcess && !m_stopping && m_frozenPids.isEmpty()) {
@@ -1969,6 +2061,12 @@ void ProtonBridgeBackend::setInteractive(bool interactive) {
     if (m_canvas) {
         m_canvas->setMouseTracking(interactive);
         m_canvas->setFocusPolicy(interactive ? Qt::StrongFocus : Qt::NoFocus);
+    }
+}
+
+void ProtonBridgeBackend::setUvCrop(const QRectF &crop) {
+    if (m_canvas) {
+        m_canvas->setUvCrop(crop);
     }
 }
 

@@ -37,6 +37,12 @@ enum class ScaleMode {
     Stretch
 };
 
+enum class DisplayMode {
+    PerMonitor, // Independent wallpaper & playlist per monitor
+    Clone,      // Mirror one wallpaper across all monitors
+    Stretch     // Span one wallpaper seamlessly across all monitors
+};
+
 enum class WallpaperSource {
     SteamWorkshop,
     DefaultPreset,
@@ -174,6 +180,22 @@ inline ScaleMode scaleModeFromString(const QString &str) {
     if (lower == QLatin1String("fit")) return ScaleMode::Fit;
     if (lower == QLatin1String("stretch")) return ScaleMode::Stretch;
     return ScaleMode::Fill;
+}
+
+inline QString displayModeToString(DisplayMode mode) {
+    switch (mode) {
+    case DisplayMode::PerMonitor: return QStringLiteral("per_monitor");
+    case DisplayMode::Clone: return QStringLiteral("clone");
+    case DisplayMode::Stretch: return QStringLiteral("stretch");
+    }
+    return QStringLiteral("per_monitor");
+}
+
+inline DisplayMode displayModeFromString(const QString &str) {
+    const QString lower = str.trimmed().toLower();
+    if (lower == QLatin1String("clone")) return DisplayMode::Clone;
+    if (lower == QLatin1String("stretch")) return DisplayMode::Stretch;
+    return DisplayMode::PerMonitor;
 }
 
 } // namespace wayloom

@@ -28,6 +28,7 @@ public:
     void setScaleMode(ScaleMode mode) override;
     void setFpsLimit(int fps) override;
     void setFlipHorizontal(bool flip) override;
+    void setUvCrop(const QRectF &crop) override;
     void applyCustomProperties(const QJsonObject &props) override;
 
 private:
@@ -40,6 +41,8 @@ private:
     QJsonObject m_properties;
     int m_fpsLimit = 60;
     bool m_muted = true;
+    bool m_flipHorizontal = false;
+    QRectF m_uvCrop{0.0, 0.0, 1.0, 1.0};
 };
 
 } // namespace wayloom

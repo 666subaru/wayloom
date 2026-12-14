@@ -47,8 +47,18 @@ struct PlaylistConfig {
     QMap<QString, QStringList> savedPlaylists;
 };
 
-struct AppConfig {
+struct MonitorProfile {
+    DisplayMode displayMode = DisplayMode::PerMonitor;
     QMap<QString, ScreenWallpaperConfig> screens;
+};
+
+struct AppConfig {
+    DisplayMode displayMode = DisplayMode::PerMonitor;
+    bool playlistSyncAllScreens = false;
+    int cardSizeMode = 1; // 0=Small, 1=Medium, 2=Large
+    QMap<QString, ScreenWallpaperConfig> screens;
+    QMap<QString, PlaylistConfig> screenPlaylists; // Independent playlist per screen
+    QMap<QString, MonitorProfile> monitorProfiles; // Saved multi-monitor layouts
     QStringList customDirs;
     QSet<QString> favorites;
     QMap<QString, QJsonObject> wallpaperProperties; // itemKey -> user property overrides
@@ -62,7 +72,7 @@ struct AppConfig {
     bool minimizeToTray = true;
     bool autostart = false;
     FilterPreferences filters;
-    PlaylistConfig playlist;
+    PlaylistConfig playlist; // Shared/global playlist (used in Clone/Stretch or synced mode)
 };
 
 class ConfigManager {

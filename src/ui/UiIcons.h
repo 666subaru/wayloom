@@ -31,7 +31,13 @@ public:
         ExternalLink,
         Download,
         SortAsc,
-        SortDesc
+        SortDesc,
+        Monitor,
+        VolumeOn,
+        VolumeOff,
+        WindowPlay,
+        Tag,
+        Grid
     };
 
     static QIcon icon(Name name, const QColor &color = QColor(0xd5, 0xdb, 0xe5), int size = 16);

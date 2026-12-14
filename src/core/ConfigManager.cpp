@@ -49,7 +49,10 @@ void ConfigManager::syncAutostartDesktopFile(bool enabled) {
            << "Icon=wayloom\n"
            << "Terminal=false\n"
            << "Categories=Utility;Graphics;\n"
-           << "X-GNOME-Autostart-enabled=true\n";
+           << "X-KDE-autostart-phase=2\n"
+           << "X-KDE-StartupNotify=false\n"
+           << "X-GNOME-Autostart-enabled=true\n"
+           << "X-GNOME-Autostart-Delay=3\n";
     }
 }
 
@@ -66,6 +69,9 @@ AppConfig ConfigManager::load() {
     }
 
     const QJsonObject root = doc.object();
+    cfg.displayMode = displayModeFromString(root.value(QStringLiteral("displayMode")).toString());
+    cfg.playlistSyncAllScreens = root.value(QStringLiteral("playlistSyncAllScreens")).toBool(false);
+    cfg.cardSizeMode = qBound(0, root.value(QStringLiteral("cardSizeMode")).toInt(1), 2);
     cfg.language = root.value(QStringLiteral("language")).toString(QStringLiteral("auto"));
     cfg.qualityPreset = root.value(QStringLiteral("qualityPreset")).toString(QStringLiteral("auto"));
     cfg.preferredGpuPciId = root.value(QStringLiteral("preferredGpuPciId")).toString();
@@ -133,9 +139,7 @@ AppConfig ConfigManager::load() {
         }
     }
 
-    const QJsonObject screensObj = root.value(QStringLiteral("screens")).toObject();
-    for (auto it = screensObj.begin(); it != screensObj.end(); ++it) {
-        const QJsonObject s = it.value().toObject();
+    auto parseScreenCfg = [](const QJsonObject &s) {
         ScreenWallpaperConfig sc;
         sc.wallpaperDir = s.value(QStringLiteral("wallpaperDir")).toString();
         sc.filePath = s.value(QStringLiteral("filePath")).toString();
@@ -147,7 +151,38 @@ AppConfig ConfigManager::load() {
         sc.playbackSpeed = s.value(QStringLiteral("playbackSpeed")).toDouble(1.0);
         sc.flipHorizontal = s.value(QStringLiteral("flipHorizontal")).toBool(false);
         sc.interactive = s.value(QStringLiteral("interactive")).toBool(false);
-        cfg.screens.insert(it.key(), sc);
+        return sc;
+    };
+
+    const QJsonObject screensObj = root.value(QStringLiteral("screens")).toObject();
+    for (auto it = screensObj.begin(); it != screensObj.end(); ++it) {
+        cfg.screens.insert(it.key(), parseScreenCfg(it.value().toObject()));
+    }
+
+    const QJsonObject scrPlObj = root.value(QStringLiteral("screenPlaylists")).toObject();
+    for (auto it = scrPlObj.begin(); it != scrPlObj.end(); ++it) {
+        const QJsonObject pl = it.value().toObject();
+        PlaylistConfig pc;
+        for (const QJsonValue &v : pl.value(QStringLiteral("items")).toArray()) {
+            if (v.isString()) pc.items.append(v.toString());
+        }
+        pc.intervalMinutes = qMax(1, pl.value(QStringLiteral("intervalMinutes")).toInt(15));
+        pc.shuffle = pl.value(QStringLiteral("shuffle")).toBool(false);
+        pc.pauseOnFullscreen = pl.value(QStringLiteral("pauseOnFullscreen")).toBool(true);
+        pc.active = pl.value(QStringLiteral("active")).toBool(false);
+        cfg.screenPlaylists.insert(it.key(), pc);
+    }
+
+    const QJsonObject profsObj = root.value(QStringLiteral("monitorProfiles")).toObject();
+    for (auto it = profsObj.begin(); it != profsObj.end(); ++it) {
+        const QJsonObject po = it.value().toObject();
+        MonitorProfile mp;
+        mp.displayMode = displayModeFromString(po.value(QStringLiteral("displayMode")).toString());
+        const QJsonObject pScreens = po.value(QStringLiteral("screens")).toObject();
+        for (auto sit = pScreens.begin(); sit != pScreens.end(); ++sit) {
+            mp.screens.insert(sit.key(), parseScreenCfg(sit.value().toObject()));
+        }
+        cfg.monitorProfiles.insert(it.key(), mp);
     }
 
     return cfg;
@@ -155,6 +190,9 @@ AppConfig ConfigManager::load() {
 
 bool ConfigManager::save(const AppConfig &config) {
     QJsonObject root;
+    root.insert(QStringLiteral("displayMode"), displayModeToString(config.displayMode));
+    root.insert(QStringLiteral("playlistSyncAllScreens"), config.playlistSyncAllScreens);
+    root.insert(QStringLiteral("cardSizeMode"), config.cardSizeMode);
     root.insert(QStringLiteral("language"), config.language);
     root.insert(QStringLiteral("qualityPreset"), config.qualityPreset);
     root.insert(QStringLiteral("preferredGpuPciId"), config.preferredGpuPciId);
@@ -212,9 +250,7 @@ bool ConfigManager::save(const AppConfig &config) {
     pl.insert(QStringLiteral("savedPlaylists"), savedPl);
     root.insert(QStringLiteral("playlist"), pl);
 
-    QJsonObject screensObj;
-    for (auto it = config.screens.begin(); it != config.screens.end(); ++it) {
-        const ScreenWallpaperConfig &sc = it.value();
+    auto serializeScreenCfg = [](const ScreenWallpaperConfig &sc) {
         QJsonObject s;
         s.insert(QStringLiteral("wallpaperDir"), sc.wallpaperDir);
         s.insert(QStringLiteral("filePath"), sc.filePath);
@@ -226,9 +262,42 @@ bool ConfigManager::save(const AppConfig &config) {
         s.insert(QStringLiteral("playbackSpeed"), sc.playbackSpeed);
         s.insert(QStringLiteral("flipHorizontal"), sc.flipHorizontal);
         s.insert(QStringLiteral("interactive"), sc.interactive);
-        screensObj.insert(it.key(), s);
+        return s;
+    };
+
+    QJsonObject screensObj;
+    for (auto it = config.screens.begin(); it != config.screens.end(); ++it) {
+        screensObj.insert(it.key(), serializeScreenCfg(it.value()));
     }
     root.insert(QStringLiteral("screens"), screensObj);
+
+    QJsonObject scrPlObj;
+    for (auto it = config.screenPlaylists.begin(); it != config.screenPlaylists.end(); ++it) {
+        const PlaylistConfig &pc = it.value();
+        QJsonObject pl;
+        QJsonArray items;
+        for (const QString &p : pc.items) items.append(p);
+        pl.insert(QStringLiteral("items"), items);
+        pl.insert(QStringLiteral("intervalMinutes"), pc.intervalMinutes);
+        pl.insert(QStringLiteral("shuffle"), pc.shuffle);
+        pl.insert(QStringLiteral("pauseOnFullscreen"), pc.pauseOnFullscreen);
+        pl.insert(QStringLiteral("active"), pc.active);
+        scrPlObj.insert(it.key(), pl);
+    }
+    root.insert(QStringLiteral("screenPlaylists"), scrPlObj);
+
+    QJsonObject profsObj;
+    for (auto it = config.monitorProfiles.begin(); it != config.monitorProfiles.end(); ++it) {
+        QJsonObject po;
+        po.insert(QStringLiteral("displayMode"), displayModeToString(it.value().displayMode));
+        QJsonObject pScreens;
+        for (auto sit = it.value().screens.begin(); sit != it.value().screens.end(); ++sit) {
+            pScreens.insert(sit.key(), serializeScreenCfg(sit.value()));
+        }
+        po.insert(QStringLiteral("screens"), pScreens);
+        profsObj.insert(it.key(), po);
+    }
+    root.insert(QStringLiteral("monitorProfiles"), profsObj);
 
     QFile file(configFilePath());
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {

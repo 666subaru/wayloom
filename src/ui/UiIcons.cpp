@@ -277,6 +277,73 @@ QPixmap renderGlyph(UiIcons::Name name, const QColor &color, int size, qreal dpr
         p.drawLine(QPointF(16.5, 14.0), QPointF(12, 18.5));
         break;
     }
+    case UiIcons::Name::Monitor: {
+        p.drawRoundedRect(QRectF(3.0, 4.5, 18.0, 12.0), 2.0, 2.0);
+        p.drawLine(QPointF(8.5, 19.8), QPointF(15.5, 19.8));
+        p.drawLine(QPointF(12.0, 16.5), QPointF(12.0, 19.8));
+        break;
+    }
+    case UiIcons::Name::VolumeOn: {
+        QPainterPath spk;
+        spk.moveTo(4.0, 9.5);
+        spk.lineTo(8.0, 9.5);
+        spk.lineTo(13.0, 5.5);
+        spk.lineTo(13.0, 18.5);
+        spk.lineTo(8.0, 14.5);
+        spk.lineTo(4.0, 14.5);
+        spk.closeSubpath();
+        p.drawPath(spk);
+        p.drawArc(QRectF(12.5, 8.0, 5.5, 8.0), -55 * 16, 110 * 16);
+        p.drawArc(QRectF(14.0, 5.5, 7.5, 13.0), -55 * 16, 110 * 16);
+        break;
+    }
+    case UiIcons::Name::VolumeOff: {
+        QPainterPath spk;
+        spk.moveTo(4.0, 9.5);
+        spk.lineTo(8.0, 9.5);
+        spk.lineTo(13.0, 5.5);
+        spk.lineTo(13.0, 18.5);
+        spk.lineTo(8.0, 14.5);
+        spk.lineTo(4.0, 14.5);
+        spk.closeSubpath();
+        p.drawPath(spk);
+        p.drawLine(QPointF(16.0, 9.0), QPointF(20.5, 15.0));
+        p.drawLine(QPointF(20.5, 9.0), QPointF(16.0, 15.0));
+        break;
+    }
+    case UiIcons::Name::WindowPlay: {
+        p.drawRoundedRect(QRectF(3.5, 4.5, 17.0, 15.0), 2.2, 2.2);
+        p.drawLine(QPointF(3.5, 8.5), QPointF(20.5, 8.5));
+        QPainterPath tri;
+        tri.moveTo(10.0, 11.0);
+        tri.lineTo(15.2, 14.0);
+        tri.lineTo(10.0, 17.0);
+        tri.closeSubpath();
+        p.setBrush(color);
+        p.drawPath(tri);
+        break;
+    }
+    case UiIcons::Name::Tag: {
+        QPainterPath tag;
+        tag.moveTo(4.5, 11.5);
+        tag.lineTo(4.5, 5.5);
+        tag.quadTo(4.5, 4.5, 5.5, 4.5);
+        tag.lineTo(11.5, 4.5);
+        tag.lineTo(19.5, 12.5);
+        tag.lineTo(12.5, 19.5);
+        tag.closeSubpath();
+        p.drawPath(tag);
+        p.setBrush(color);
+        p.drawEllipse(QPointF(8.3, 8.3), 1.2, 1.2);
+        break;
+    }
+    case UiIcons::Name::Grid: {
+        p.drawRoundedRect(QRectF(4.0, 4.0, 6.8, 6.8), 1.4, 1.4);
+        p.drawRoundedRect(QRectF(13.2, 4.0, 6.8, 6.8), 1.4, 1.4);
+        p.drawRoundedRect(QRectF(4.0, 13.2, 6.8, 6.8), 1.4, 1.4);
+        p.drawRoundedRect(QRectF(13.2, 13.2, 6.8, 6.8), 1.4, 1.4);
+        break;
+    }
     }
     return pm;
 }

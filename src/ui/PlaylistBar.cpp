@@ -70,7 +70,9 @@ PlaylistBar::PlaylistBar(WallpaperManager *manager, QWidget *parent)
     m_clearBtn->setIconSize(QSize(14, 14));
 
     connect(m_playBtn, &QPushButton::clicked, this, &PlaylistBar::onTogglePlay);
-    connect(m_nextBtn, &QPushButton::clicked, m_manager, &WallpaperManager::nextPlaylistItem);
+    connect(m_nextBtn, &QPushButton::clicked, this, [this]() {
+        m_manager->nextPlaylistItem(m_screenName);
+    });
     connect(m_addBtn, &QPushButton::clicked, this, &PlaylistBar::addSelectedRequested);
     connect(m_configBtn, &QPushButton::clicked, this, &PlaylistBar::onConfigure);
     connect(m_saveBtn, &QPushButton::clicked, this, &PlaylistBar::onSaveNamed);
@@ -102,16 +104,21 @@ PlaylistBar::PlaylistBar(WallpaperManager *manager, QWidget *parent)
     root->addWidget(m_clearBtn);
     root->addWidget(scroll, 1);
 
-    connect(m_manager, &WallpaperManager::playlistStateChanged, this, [this](bool running, int) {
-        m_playBtn->setText(running ? L("pl.stop") : L("pl.play"));
-        m_playBtn->setIcon(UiIcons::icon(running ? UiIcons::Name::Stop : UiIcons::Name::Play, Qt::white, 14));
+    connect(m_manager, &WallpaperManager::playlistStateChanged, this, [this](const QString &, bool, int) {
+        retranslateUi();
         refreshThumbnails();
     });
-    connect(m_manager, &WallpaperManager::activeWallpaperChanged, this, [this](const QString &, const WallpaperItem &item) {
-        const QString key = !item.dirPath.isEmpty() ? item.dirPath : item.filePath;
-        if (key != m_activeItemKey) {
-            m_activeItemKey = key;
-            refreshThumbnails();
+    connect(m_manager, &WallpaperManager::displayModeChanged, this, [this](DisplayMode) {
+        retranslateUi();
+        refreshThumbnails();
+    });
+    connect(m_manager, &WallpaperManager::activeWallpaperChanged, this, [this](const QString &scr, const WallpaperItem &item) {
+        if (m_manager->isPlaylistSyncedAllScreens() || scr == m_screenName || m_screenName.isEmpty()) {
+            const QString key = !item.dirPath.isEmpty() ? item.dirPath : item.filePath;
+            if (key != m_activeItemKey) {
+                m_activeItemKey = key;
+                refreshThumbnails();
+            }
         }
     });
 
@@ -119,8 +126,13 @@ PlaylistBar::PlaylistBar(WallpaperManager *manager, QWidget *parent)
 }
 
 void PlaylistBar::retranslateUi() {
-    m_titleLabel->setText(L("pl.title"));
-    const bool running = m_manager->isPlaylistRunning();
+    const QString scope = m_manager->isPlaylistSyncedAllScreens()
+                              ? L("pl.all_screens_tag")
+                              : m_screenName;
+    m_titleLabel->setText(scope.isEmpty()
+                              ? L("pl.title")
+                              : QStringLiteral("%1 (%2)").arg(L("pl.title"), scope));
+    const bool running = m_manager->isPlaylistRunning(m_screenName);
     m_playBtn->setText(running ? L("pl.stop") : L("pl.play"));
     m_playBtn->setIcon(UiIcons::icon(running ? UiIcons::Name::Stop : UiIcons::Name::Play, Qt::white, 14));
     m_nextBtn->setToolTip(L("pl.next"));
@@ -137,14 +149,23 @@ void PlaylistBar::setLibraryItems(const QVector<WallpaperItem> &items) {
 }
 
 void PlaylistBar::setActiveScreenName(const QString &screenName) {
-    m_screenName = screenName;
+    if (m_screenName != screenName) {
+        m_screenName = screenName;
+        const WallpaperItem active = m_manager->activeWallpaper(m_screenName);
+        m_activeItemKey = active.isValid()
+                              ? (!active.dirPath.isEmpty() ? active.dirPath : active.filePath)
+                              : QString();
+        retranslateUi();
+        refreshThumbnails();
+    }
 }
 
 void PlaylistBar::addItem(const WallpaperItem &item) {
     const QString key = !item.dirPath.isEmpty() ? item.dirPath : item.filePath;
     if (key.isEmpty()) return;
-    if (!m_manager->config().playlist.items.contains(key)) {
-        m_manager->config().playlist.items.append(key);
+    PlaylistConfig &pc = m_manager->playlistConfigForScreen(m_screenName);
+    if (!pc.items.contains(key)) {
+        pc.items.append(key);
         m_manager->saveConfig();
         refreshThumbnails();
     }
@@ -156,7 +177,7 @@ void PlaylistBar::refreshThumbnails() {
         delete child;
     }
 
-    const QStringList &keys = m_manager->config().playlist.items;
+    const QStringList &keys = m_manager->playlistConfigForScreen(m_screenName).items;
     if (keys.isEmpty()) {
         auto *lbl = new QLabel(QStringLiteral("  —"), m_thumbsContainer);
         lbl->setStyleSheet(QStringLiteral("color:#626975; font-size:11px;"));
@@ -200,7 +221,7 @@ void PlaylistBar::refreshThumbnails() {
 
         btn->setContextMenuPolicy(Qt::CustomContextMenu);
         connect(btn, &QPushButton::customContextMenuRequested, this, [this, key](const QPoint &) {
-            m_manager->config().playlist.items.removeAll(key);
+            m_manager->playlistConfigForScreen(m_screenName).items.removeAll(key);
             m_manager->saveConfig();
             refreshThumbnails();
         });
@@ -213,14 +234,16 @@ void PlaylistBar::refreshThumbnails() {
 }
 
 void PlaylistBar::onTogglePlay() {
-    if (m_manager->isPlaylistRunning()) {
-        m_manager->stopPlaylist();
+    if (m_manager->isPlaylistRunning(m_screenName)) {
+        m_manager->stopPlaylist(m_screenName);
     } else {
         m_manager->startPlaylist(m_screenName);
     }
 }
 
 void PlaylistBar::onConfigure() {
+    PlaylistConfig &pc = m_manager->playlistConfigForScreen(m_screenName);
+
     QDialog dlg(this);
     dlg.setWindowTitle(L("pl.title") + QStringLiteral(" — ") + L("pl.config"));
     dlg.setStyleSheet(QStringLiteral(R"qss(
@@ -238,18 +261,23 @@ void PlaylistBar::onConfigure() {
 
     auto *intervalSpin = new QSpinBox(&dlg);
     intervalSpin->setRange(1, 720);
-    intervalSpin->setValue(m_manager->config().playlist.intervalMinutes);
+    intervalSpin->setValue(pc.intervalMinutes);
     intervalSpin->setSuffix(QLatin1Char(' ') + L("pl.minutes"));
 
     auto *shuffleCheck = new QCheckBox(L("pl.shuffle"), &dlg);
-    shuffleCheck->setChecked(m_manager->config().playlist.shuffle);
+    shuffleCheck->setChecked(pc.shuffle);
 
     auto *pauseFsCheck = new QCheckBox(L("pl.pause_fs"), &dlg);
-    pauseFsCheck->setChecked(m_manager->config().playlist.pauseOnFullscreen);
+    pauseFsCheck->setChecked(pc.pauseOnFullscreen);
+
+    auto *syncAllCheck = new QCheckBox(L("pl.sync_all"), &dlg);
+    syncAllCheck->setChecked(m_manager->isPlaylistSyncedAllScreens());
+    syncAllCheck->setEnabled(m_manager->displayMode() == DisplayMode::PerMonitor);
 
     lay->addRow(L("pl.interval"), intervalSpin);
     lay->addRow(shuffleCheck);
     lay->addRow(pauseFsCheck);
+    lay->addRow(syncAllCheck);
 
     auto *btns = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel, &dlg);
     if (auto *okB = btns->button(QDialogButtonBox::Ok)) {
@@ -264,21 +292,28 @@ void PlaylistBar::onConfigure() {
     lay->addRow(btns);
 
     if (dlg.exec() == QDialog::Accepted) {
-        m_manager->config().playlist.intervalMinutes = intervalSpin->value();
-        m_manager->config().playlist.shuffle = shuffleCheck->isChecked();
-        m_manager->config().playlist.pauseOnFullscreen = pauseFsCheck->isChecked();
+        if (m_manager->displayMode() == DisplayMode::PerMonitor) {
+            m_manager->setPlaylistSyncAllScreens(syncAllCheck->isChecked());
+        }
+        PlaylistConfig &targetPc = m_manager->playlistConfigForScreen(m_screenName);
+        targetPc.intervalMinutes = intervalSpin->value();
+        targetPc.shuffle = shuffleCheck->isChecked();
+        targetPc.pauseOnFullscreen = pauseFsCheck->isChecked();
         m_manager->saveConfig();
-        m_manager->updatePlaylistTimer();
+        m_manager->updatePlaylistTimer(m_screenName);
+        retranslateUi();
+        refreshThumbnails();
     }
 }
 
 void PlaylistBar::onSaveNamed() {
-    if (m_manager->config().playlist.items.isEmpty()) return;
+    const PlaylistConfig &pc = m_manager->playlistConfigForScreen(m_screenName);
+    if (pc.items.isEmpty()) return;
     bool ok = false;
     const QString name = QInputDialog::getText(this, L("pl.save"), L("pl.save_prompt"),
                                                QLineEdit::Normal, L("pl.default_name"), &ok);
     if (ok && !name.trimmed().isEmpty()) {
-        m_manager->config().playlist.savedPlaylists.insert(name.trimmed(), m_manager->config().playlist.items);
+        m_manager->config().playlist.savedPlaylists.insert(name.trimmed(), pc.items);
         m_manager->saveConfig();
     }
 }
@@ -290,15 +325,15 @@ void PlaylistBar::onLoadNamed() {
     const QString choice = QInputDialog::getItem(this, L("pl.load"), L("pl.load_prompt"),
                                                  saved.keys(), 0, false, &ok);
     if (ok && saved.contains(choice)) {
-        m_manager->config().playlist.items = saved.value(choice);
+        m_manager->playlistConfigForScreen(m_screenName).items = saved.value(choice);
         m_manager->saveConfig();
         refreshThumbnails();
     }
 }
 
 void PlaylistBar::onClear() {
-    m_manager->stopPlaylist();
-    m_manager->config().playlist.items.clear();
+    m_manager->stopPlaylist(m_screenName);
+    m_manager->playlistConfigForScreen(m_screenName).items.clear();
     m_manager->saveConfig();
     refreshThumbnails();
 }

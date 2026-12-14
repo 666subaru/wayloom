@@ -60,6 +60,7 @@ public:
 
     void retranslateUi();
     void ensureLoaded();
+    void applyExternalFilter(const WorkshopQuery &query);
     void setInstalledIds(const QSet<QString> &ids);
 
 Q_SIGNALS:

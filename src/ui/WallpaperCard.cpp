@@ -1,5 +1,6 @@
 #include "WallpaperCard.h"
 #include "core/I18n.h"
+#include "ui/UiIcons.h"
 
 #include <QContextMenuEvent>
 #include <QEasingCurve>
@@ -289,21 +290,65 @@ void WallpaperCard::mouseDoubleClickEvent(QMouseEvent *event) {
 
 void WallpaperCard::contextMenuEvent(QContextMenuEvent *event) {
     QMenu menu(this);
-    menu.setStyleSheet(QStringLiteral(
+    const QString menuStyle = QStringLiteral(
         "QMenu { background:#1e2128; border:1px solid #2e333e; border-radius:6px; padding:4px; color:#e5e9f0; }"
-        "QMenu::item { padding:6px 18px; border-radius:4px; }"
+        "QMenu::item { padding:6px 20px 6px 12px; border-radius:4px; }"
         "QMenu::item:selected { background:#2c3548; color:#ffffff; }"
-    ));
-    auto *applyAct = menu.addAction(L("btn.apply"));
-    auto *plAct = menu.addAction(L("pl.add"));
-    auto *favAct = menu.addAction(m_favorite ? L("btn.fav_rem") : L("btn.fav_add"));
+        "QMenu::separator { height:1px; background:#2b303b; margin:4px 8px; }"
+    );
+    menu.setStyleSheet(menuStyle);
+
+    const QColor ink(0xd2, 0xd9, 0xe5);
+    const QColor accent(0x60, 0xa5, 0xfa);
+    const QColor starGold(0xfb, 0xbf, 0x24);
+
+    auto *applyAct = menu.addAction(UiIcons::icon(UiIcons::Name::Play, accent, 14), L("btn.apply"));
+    auto *plAct = menu.addAction(UiIcons::icon(UiIcons::Name::Plus, ink, 14), L("pl.add"));
+    auto *favAct = menu.addAction(
+        UiIcons::icon(m_favorite ? UiIcons::Name::StarFilled : UiIcons::Name::StarOutline,
+                      m_favorite ? starGold : ink, 14),
+        m_favorite ? L("btn.fav_rem") : L("btn.fav_add"));
+
     menu.addSeparator();
-    auto *openAct = menu.addAction(L("btn.open_dir"));
+
+    bool isWorkshopDigits = (m_item.source == WallpaperSource::SteamWorkshop && !m_item.id.isEmpty());
+    if (isWorkshopDigits) {
+        for (const QChar c : m_item.id) {
+            if (!c.isDigit()) { isWorkshopDigits = false; break; }
+        }
+    }
+    QAction *wsAct = nullptr;
+    if (isWorkshopDigits) {
+        wsAct = menu.addAction(UiIcons::icon(UiIcons::Name::ExternalLink, ink, 14), L("ctx.open_workshop"));
+    }
+    auto *relatedAct = menu.addAction(UiIcons::icon(UiIcons::Name::Tag, ink, 14), L("ctx.related"));
+
+    menu.addSeparator();
+
+    auto *playWinAct = menu.addAction(UiIcons::icon(UiIcons::Name::WindowPlay, ink, 14), L("ctx.play_window"));
+    auto *openAct = menu.addAction(UiIcons::icon(UiIcons::Name::FolderOpen, ink, 14), L("btn.open_dir"));
+    openAct->setEnabled(!m_item.dirPath.isEmpty());
+
+    menu.addSeparator();
+
+    auto *viewMenu = menu.addMenu(UiIcons::icon(UiIcons::Name::Grid, ink, 14), L("ctx.view"));
+    viewMenu->setStyleSheet(menuStyle);
+    auto *szSmall = viewMenu->addAction(L("ctx.size_small"));
+    auto *szMed = viewMenu->addAction(L("ctx.size_medium"));
+    auto *szLarge = viewMenu->addAction(L("ctx.size_large"));
 
     connect(applyAct, &QAction::triggered, this, [this]() { Q_EMIT doubleClicked(m_item); });
     connect(plAct, &QAction::triggered, this, [this]() { Q_EMIT addToPlaylistRequested(m_item); });
     connect(favAct, &QAction::triggered, this, [this]() { Q_EMIT toggleFavoriteRequested(m_item); });
+    if (wsAct) {
+        connect(wsAct, &QAction::triggered, this, [this]() { Q_EMIT openInWorkshopRequested(m_item); });
+    }
+    connect(relatedAct, &QAction::triggered, this, [this]() { Q_EMIT findRelatedRequested(m_item); });
+    connect(playWinAct, &QAction::triggered, this, [this]() { Q_EMIT playInWindowRequested(m_item); });
     connect(openAct, &QAction::triggered, this, [this]() { Q_EMIT openFolderRequested(m_item); });
+    connect(szSmall, &QAction::triggered, this, [this]() { Q_EMIT cardSizeChanged(0); });
+    connect(szMed, &QAction::triggered, this, [this]() { Q_EMIT cardSizeChanged(1); });
+    connect(szLarge, &QAction::triggered, this, [this]() { Q_EMIT cardSizeChanged(2); });
 
     menu.exec(event->globalPos());
 }

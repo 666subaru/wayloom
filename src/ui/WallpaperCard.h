@@ -24,6 +24,10 @@ Q_SIGNALS:
     void addToPlaylistRequested(const WallpaperItem &item);
     void toggleFavoriteRequested(const WallpaperItem &item);
     void openFolderRequested(const WallpaperItem &item);
+    void openInWorkshopRequested(const WallpaperItem &item);
+    void findRelatedRequested(const WallpaperItem &item);
+    void playInWindowRequested(const WallpaperItem &item);
+    void cardSizeChanged(int sizeMode);
 
 protected:
     void paintEvent(QPaintEvent *event) override;

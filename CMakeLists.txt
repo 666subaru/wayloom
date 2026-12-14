@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.22)
-project(Wayloom VERSION 0.4.1 LANGUAGES CXX)
+project(Wayloom VERSION 0.5.0 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -69,6 +69,10 @@ add_executable(wayloom
     src/core/WallpaperManager.cpp
     src/ui/MainWindow.h
     src/ui/MainWindow.cpp
+    src/ui/MonitorDialog.h
+    src/ui/MonitorDialog.cpp
+    src/ui/DiscoverBrowser.h
+    src/ui/DiscoverBrowser.cpp
     src/ui/SettingsDialog.h
     src/ui/SettingsDialog.cpp
     src/ui/PlaylistBar.h

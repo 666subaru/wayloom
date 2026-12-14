@@ -91,6 +91,7 @@ WebEngineBackend::WebEngineBackend(QObject *parent)
     connect(m_view, &QWebEngineView::loadFinished, this, [this](bool ok) {
         if (ok) {
             dispatchProperties();
+            setUvCrop(m_uvCrop);
         } else {
             Q_EMIT errorOccurred(QStringLiteral("Failed to load web wallpaper page"));
         }
@@ -252,10 +253,35 @@ void WebEngineBackend::setFpsLimit(int fps) {
 }
 
 void WebEngineBackend::setFlipHorizontal(bool flip) {
+    m_flipHorizontal = flip;
+    setUvCrop(m_uvCrop);
+}
+
+void WebEngineBackend::setUvCrop(const QRectF &crop) {
+    m_uvCrop = (crop.isValid() && crop.width() > 0.01 && crop.height() > 0.01)
+        ? crop
+        : QRectF(0.0, 0.0, 1.0, 1.0);
     if (!m_view || !m_view->page()) return;
-    const QString js = flip
-        ? QStringLiteral("document.documentElement.style.transform = 'scaleX(-1)';")
-        : QStringLiteral("document.documentElement.style.transform = '';");
+    const bool hasSubCrop = (m_uvCrop.x() > 0.001 || m_uvCrop.y() > 0.001 ||
+                             m_uvCrop.width() < 0.999 || m_uvCrop.height() < 0.999);
+    QStringList xforms;
+    if (hasSubCrop) {
+        const double sx = 1.0 / m_uvCrop.width();
+        const double sy = 1.0 / m_uvCrop.height();
+        const double txPct = -m_uvCrop.left() * 100.0;
+        const double tyPct = -m_uvCrop.top() * 100.0;
+        xforms << QStringLiteral("scale(%1, %2) translate(%3%, %4%)")
+                      .arg(sx, 0, 'f', 4).arg(sy, 0, 'f', 4)
+                      .arg(txPct, 0, 'f', 3).arg(tyPct, 0, 'f', 3);
+    }
+    if (m_flipHorizontal) {
+        xforms << QStringLiteral("scaleX(-1)");
+    }
+    const QString origin = hasSubCrop ? QStringLiteral("0 0") : QStringLiteral("50% 50%");
+    const QString js = QStringLiteral(
+        "document.documentElement.style.transformOrigin='%1';"
+        "document.documentElement.style.transform='%2';"
+    ).arg(origin, xforms.join(QLatin1Char(' ')));
     m_view->page()->runJavaScript(js);
 }
 

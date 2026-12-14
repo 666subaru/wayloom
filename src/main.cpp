@@ -5,6 +5,7 @@
 #include "core/WallpaperManager.h"
 #include "core/WorkshopScanner.h"
 #include "ui/MainWindow.h"
+#include "ui/MonitorDialog.h"
 #include "ui/SettingsDialog.h"
 
 #include <QApplication>
@@ -105,7 +106,7 @@ int main(int argc, char *argv[]) {
 
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("Wayloom"));
-    app.setApplicationVersion(QStringLiteral("0.4.1"));
+    app.setApplicationVersion(QStringLiteral("0.5.0"));
     app.setOrganizationName(QStringLiteral("Wayloom"));
     app.setWindowIcon(QIcon(QStringLiteral(":/icons/wayloom.png")));
     app.setQuitOnLastWindowClosed(false);
@@ -380,10 +381,6 @@ int main(int argc, char *argv[]) {
         appendAppLog(QStringLiteral("[ERROR] ") + err);
     });
 
-    if (parser.isSet(restoreOpt)) {
-        manager.restoreSavedWallpapers();
-    }
-
     if (parser.isSet(setOpt)) {
         const QString targetPath = parser.value(setOpt);
         wayloom::WorkshopScanner scanner;
@@ -411,7 +408,17 @@ int main(int argc, char *argv[]) {
         manager.applyWallpaper(targetScreen, item, cfg);
     }
 
+    // Keep existing autostart desktop entry upgraded (e.g. X-KDE-autostart-phase=2)
+    if (isNormalGuiLaunch && manager.config().autostart) {
+        wayloom::ConfigManager::syncAutostartDesktopFile(true);
+    }
+
     wayloom::MainWindow mainWindow(&manager);
+
+    // Defer saved wallpaper restoration until Qt's event loop is running and Wayland/PipeWire settle
+    if (parser.isSet(restoreOpt)) {
+        manager.restoreSavedWallpapersDeferred();
+    }
 
     if (isNormalGuiLaunch && ipcServer.isListening()) {
         QObject::connect(&ipcServer, &QLocalServer::newConnection, &mainWindow, [&]() {
@@ -440,10 +447,26 @@ int main(int argc, char *argv[]) {
                 mainWindow.selectWallpaperById(targetId);
             }
             const QString targetTab = qEnvironmentVariable("WAYLOOM_SELFTEST_TAB");
-            if (targetTab == QLatin1String("workshop")) {
+            if (targetTab == QLatin1String("discover")) {
+                mainWindow.openDiscoverTab();
+            } else if (targetTab == QLatin1String("workshop")) {
                 mainWindow.openWorkshopTab();
             } else if (targetTab == QLatin1String("favorites")) {
                 mainWindow.openFavoritesTab();
+            } else if (targetTab == QLatin1String("monitors")) {
+                const QString firstScreen = QGuiApplication::screens().isEmpty()
+                                                ? QString()
+                                                : QGuiApplication::screens().first()->name();
+                auto *dlg = new wayloom::MonitorDialog(&manager, firstScreen, &mainWindow);
+                dlg->setAttribute(Qt::WA_DeleteOnClose);
+                dlg->show();
+                QTimer::singleShot(350, dlg, [dlg, &manager, &app, outDir]() {
+                    dlg->grab().save(outDir + QStringLiteral("/07_monitors_dialog.png"));
+                    dlg->close();
+                    manager.stopAll();
+                    app.quit();
+                });
+                return;
             } else if (targetTab == QLatin1String("settings")) {
                 auto *dlg = new wayloom::SettingsDialog(&manager, &mainWindow);
                 dlg->setAttribute(Qt::WA_DeleteOnClose);
@@ -470,7 +493,10 @@ int main(int argc, char *argv[]) {
                 });
                 return;
             }
-            QTimer::singleShot(targetTab == QLatin1String("workshop") ? 2200 : 350, &mainWindow, [&, outDir]() {
+            const int waitMs = (targetTab == QLatin1String("workshop") || targetTab == QLatin1String("discover"))
+                                   ? 3200
+                                   : 350;
+            QTimer::singleShot(waitMs, &mainWindow, [&, outDir]() {
                 if (qEnvironmentVariableIntValue("WAYLOOM_SELFTEST_SCROLL") > 0) {
                     mainWindow.scrollInspectorToBottom();
                 }

@@ -572,6 +572,25 @@ void WorkshopBrowser::ensureLoaded() {
     }
 }
 
+void WorkshopBrowser::applyExternalFilter(const WorkshopQuery &query) {
+    {
+        QSignalBlocker b1(m_searchEdit), b2(m_sortCombo), b3(m_typeCombo),
+                       b4(m_categoryCombo), b5(m_ageCombo), b6(m_resCombo);
+        m_searchEdit->setText(query.searchText);
+        auto setComboData = [](QComboBox *cb, const QString &val) {
+            const int idx = cb->findData(val);
+            if (idx >= 0) cb->setCurrentIndex(idx);
+        };
+        if (!query.sort.isEmpty()) setComboData(m_sortCombo, query.sort);
+        setComboData(m_typeCombo, query.typeTag);
+        setComboData(m_categoryCombo, query.categoryTag);
+        if (!query.ageTag.isEmpty()) setComboData(m_ageCombo, query.ageTag);
+        setComboData(m_resCombo, query.resolutionTag);
+    }
+    m_loaded = true;
+    runQuery(qMax(1, query.page));
+}
+
 void WorkshopBrowser::setInstalledIds(const QSet<QString> &ids) {
     m_installedIds = ids;
     for (WorkshopTile *tile : m_tiles) {

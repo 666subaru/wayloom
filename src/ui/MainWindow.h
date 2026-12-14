@@ -2,6 +2,7 @@
 
 #include "core/WallpaperItem.h"
 #include "core/WallpaperManager.h"
+#include "ui/DiscoverBrowser.h"
 #include "ui/PlaylistBar.h"
 #include "ui/WallpaperCard.h"
 #include "ui/WorkshopBrowser.h"
@@ -36,8 +37,10 @@ public:
 
     void refreshLibrary();
     void retranslateUi();
+    void openDiscoverTab();
     void openWorkshopTab();
     void openFavoritesTab() { switchPage(1); }
+    void openMonitorDialog();
     bool selectWallpaperById(const QString &id);
     QWidget *inspectorWidget() const { return m_detailScroll ? m_detailScroll->widget() : nullptr; }
     void scrollInspectorToBottom();
@@ -74,7 +77,7 @@ private:
     void updateTabCounts();
     void loadFilterUiFromConfig();
     void saveFilterUiToConfig();
-    void switchPage(int pageIndex); // 0=Installed, 1=Favorites, 2=Workshop
+    void switchPage(int pageIndex); // 0=Installed, 1=Favorites, 2=Discover, 3=Workshop
     QString itemKey(const WallpaperItem &item) const;
     QScreen *selectedScreen() const;
     ScreenWallpaperConfig currentScreenConfig() const;
@@ -97,16 +100,19 @@ private:
     // Top Header Bar
     QPushButton *m_installedTabBtn = nullptr;
     QPushButton *m_favoritesTabBtn = nullptr;
+    QPushButton *m_discoverTabBtn = nullptr;
     QPushButton *m_workshopTabBtn = nullptr;
     QPushButton *m_toggleFilterBtn = nullptr;
     QLabel *m_screenLabel = nullptr;
     QComboBox *m_screenCombo = nullptr;
+    QPushButton *m_monitorsBtn = nullptr;
     QPushButton *m_addFolderBtn = nullptr;
     QPushButton *m_refreshBtn = nullptr;
     QPushButton *m_settingsBtn = nullptr;
 
-    // Stacked Pages (Library vs Workshop Browser)
+    // Stacked Pages (Library, Discover, Workshop Browser)
     QStackedWidget *m_mainStack = nullptr;
+    DiscoverBrowser *m_discoverBrowser = nullptr;
     WorkshopBrowser *m_workshopBrowser = nullptr;
 
     // Left Filter Sidebar & Library Top Toolbar

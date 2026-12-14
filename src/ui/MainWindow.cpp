@@ -3,6 +3,7 @@
 
 #include "core/I18n.h"
 #include "core/WorkshopScanner.h"
+#include "ui/MonitorDialog.h"
 #include "ui/SettingsDialog.h"
 #include "ui/UiIcons.h"
 
@@ -347,16 +348,22 @@ void MainWindow::setupUi() {
     m_favoritesTabBtn->setObjectName(QStringLiteral("NavTab"));
     m_favoritesTabBtn->setProperty("active", false);
 
+    m_discoverTabBtn = new QPushButton(header);
+    m_discoverTabBtn->setObjectName(QStringLiteral("NavTab"));
+    m_discoverTabBtn->setProperty("active", false);
+
     m_workshopTabBtn = new QPushButton(header);
     m_workshopTabBtn->setObjectName(QStringLiteral("NavTab"));
     m_workshopTabBtn->setProperty("active", false);
 
     connect(m_installedTabBtn, &QPushButton::clicked, this, [this]() { switchPage(0); });
     connect(m_favoritesTabBtn, &QPushButton::clicked, this, [this]() { switchPage(1); });
-    connect(m_workshopTabBtn, &QPushButton::clicked, this, [this]() { switchPage(2); });
+    connect(m_discoverTabBtn, &QPushButton::clicked, this, [this]() { switchPage(2); });
+    connect(m_workshopTabBtn, &QPushButton::clicked, this, [this]() { switchPage(3); });
 
     headerLayout->addWidget(m_installedTabBtn);
     headerLayout->addWidget(m_favoritesTabBtn);
+    headerLayout->addWidget(m_discoverTabBtn);
     headerLayout->addWidget(m_workshopTabBtn);
     headerLayout->addStretch(1);
 
@@ -364,13 +371,19 @@ void MainWindow::setupUi() {
     m_screenLabel = new QLabel(header);
     m_screenLabel->setStyleSheet(QStringLiteral("color:#8f96a3; padding-left:6px;"));
     m_screenCombo = new QComboBox(header);
-    m_screenCombo->setMinimumWidth(175);
+    m_screenCombo->setMinimumWidth(165);
     connect(m_screenCombo, &QComboBox::currentIndexChanged, this, [this]() {
         if (m_playlistBar) {
             m_playlistBar->setActiveScreenName(m_screenCombo->currentData().toString());
         }
         syncInspectorToActiveWallpaper();
     });
+
+    m_monitorsBtn = new QPushButton(header);
+    m_monitorsBtn->setObjectName(QStringLiteral("GhostBtn"));
+    m_monitorsBtn->setIcon(UiIcons::icon(UiIcons::Name::Monitor, ghostInk, 15));
+    m_monitorsBtn->setIconSize(QSize(15, 15));
+    connect(m_monitorsBtn, &QPushButton::clicked, this, &MainWindow::openMonitorDialog);
 
     m_addFolderBtn = new QPushButton(header);
     m_addFolderBtn->setObjectName(QStringLiteral("GhostBtn"));
@@ -392,6 +405,7 @@ void MainWindow::setupUi() {
 
     headerLayout->addWidget(m_screenLabel);
     headerLayout->addWidget(m_screenCombo);
+    headerLayout->addWidget(m_monitorsBtn);
     headerLayout->addWidget(m_addFolderBtn);
     headerLayout->addWidget(m_refreshBtn);
     headerLayout->addWidget(m_settingsBtn);
@@ -430,7 +444,7 @@ void MainWindow::setupUi() {
     m_resizeTimer->setSingleShot(true);
     m_resizeTimer->setInterval(120);
     connect(m_resizeTimer, &QTimer::timeout, this, [this]() {
-        if (m_currentTab != 2) rebuildGrid();
+        if (m_currentTab == 0 || m_currentTab == 1) rebuildGrid();
     });
 
     auto *filterContent = new QWidget(m_filterPanel);
@@ -865,7 +879,27 @@ void MainWindow::setupUi() {
 
     m_mainStack->addWidget(libraryPage);
 
-    // --- Page 1: Native Steam Workshop Gallery ---
+    // --- Page 1: Discover (Curated Horizontal Shelves) ---
+    m_discoverBrowser = new DiscoverBrowser(m_mainStack);
+    connect(m_discoverBrowser, &DiscoverBrowser::statusMessage, this, [this](const QString &msg) {
+        statusBar()->showMessage(msg, 7000);
+    });
+    connect(m_discoverBrowser, &DiscoverBrowser::seeMoreRequested, this, [this](const WorkshopQuery &q) {
+        switchPage(3);
+        m_workshopBrowser->applyExternalFilter(q);
+    });
+    connect(m_discoverBrowser, &DiscoverBrowser::applyInstalledRequested, this, [this](const QString &wsId) {
+        for (const auto &it : m_allItems) {
+            if (it.id == wsId) {
+                onCardClicked(it);
+                onApplyClicked();
+                return;
+            }
+        }
+    });
+    m_mainStack->addWidget(m_discoverBrowser);
+
+    // --- Page 2: Native Steam Workshop Gallery ---
     m_workshopBrowser = new WorkshopBrowser(m_mainStack);
     connect(m_workshopBrowser, &WorkshopBrowser::statusMessage, this, [this](const QString &msg) {
         statusBar()->showMessage(msg, 7000);
@@ -902,8 +936,32 @@ void MainWindow::setupUi() {
                                  .arg(QCoreApplication::applicationVersion(), L("status.ready")));
 }
 
-void MainWindow::openWorkshopTab() {
+void MainWindow::openDiscoverTab() {
     switchPage(2);
+}
+
+void MainWindow::openWorkshopTab() {
+    switchPage(3);
+}
+
+void MainWindow::openMonitorDialog() {
+    const QString curName = m_screenCombo ? m_screenCombo->currentData().toString() : QString();
+    MonitorDialog dlg(m_manager, curName, this);
+    connect(&dlg, &MonitorDialog::screenChosen, this, [this](const QString &scrName) {
+        if (!m_screenCombo || scrName.isEmpty()) return;
+        const int idx = m_screenCombo->findData(scrName);
+        if (idx >= 0) {
+            m_screenCombo->setCurrentIndex(idx);
+        }
+        if (m_playlistBar) {
+            m_playlistBar->setActiveScreenName(scrName);
+        }
+        syncInspectorToActiveWallpaper();
+    });
+    dlg.exec();
+    // Refresh screen controls in case mute or profile changed inside dialog
+    populateScreens();
+    syncInspectorToActiveWallpaper();
 }
 
 bool MainWindow::selectWallpaperById(const QString &id) {
@@ -925,16 +983,21 @@ void MainWindow::scrollInspectorToBottom() {
 void MainWindow::switchPage(int pageIndex) {
     m_currentTab = pageIndex;
     auto setActive = [](QPushButton *btn, bool active) {
+        if (!btn) return;
         btn->setProperty("active", active);
         btn->style()->unpolish(btn);
         btn->style()->polish(btn);
     };
     setActive(m_installedTabBtn, pageIndex == 0);
     setActive(m_favoritesTabBtn, pageIndex == 1);
-    setActive(m_workshopTabBtn, pageIndex == 2);
+    setActive(m_discoverTabBtn, pageIndex == 2);
+    setActive(m_workshopTabBtn, pageIndex == 3);
 
     if (pageIndex == 2) {
         m_mainStack->setCurrentIndex(1);
+        QTimer::singleShot(0, m_discoverBrowser, &DiscoverBrowser::ensureLoaded);
+    } else if (pageIndex == 3) {
+        m_mainStack->setCurrentIndex(2);
         // Defer network fetch by 1 event-loop tick so the tab switch & loading bar paint immediately
         QTimer::singleShot(0, m_workshopBrowser, &WorkshopBrowser::ensureLoaded);
     } else {
@@ -947,10 +1010,12 @@ void MainWindow::retranslateUi() {
     setWindowTitle(QStringLiteral("Wayloom %1 — %2")
                        .arg(QCoreApplication::applicationVersion(), L("app.subtitle")));
     updateTabCounts();
+    if (m_discoverTabBtn) m_discoverTabBtn->setText(L("nav.discover"));
     m_workshopTabBtn->setText(L("nav.workshop"));
     m_toggleFilterBtn->setText(L("btn.filters"));
     m_sortDirBtn->setToolTip(L("lbl.sort_dir"));
     m_screenLabel->setText(L("lbl.screen"));
+    if (m_monitorsBtn) m_monitorsBtn->setText(L("btn.monitors"));
     m_addFolderBtn->setText(L("btn.add_folder"));
     m_refreshBtn->setText(L("btn.refresh"));
     m_settingsBtn->setText(L("btn.settings"));
@@ -1029,6 +1094,7 @@ void MainWindow::retranslateUi() {
         rebuildTagFilters();
     }
     if (m_playlistBar) m_playlistBar->retranslateUi();
+    if (m_discoverBrowser) m_discoverBrowser->retranslateUi();
     if (m_workshopBrowser) m_workshopBrowser->retranslateUi();
 }
 
@@ -1076,7 +1142,10 @@ void MainWindow::setupTrayIcon() {
     });
 
     m_trayNextAct = menu->addAction(L("tray.next"));
-    connect(m_trayNextAct, &QAction::triggered, m_manager, &WallpaperManager::nextPlaylistItem);
+    connect(m_trayNextAct, &QAction::triggered, this, [this]() {
+        const QString scr = m_screenCombo ? m_screenCombo->currentData().toString() : QString();
+        m_manager->nextPlaylistItem(scr);
+    });
 
     m_trayPauseAct = menu->addAction(L("tray.pause"));
     connect(m_trayPauseAct, &QAction::triggered, this, &MainWindow::onTogglePauseAll);
@@ -1109,10 +1178,11 @@ void MainWindow::populateScreens() {
     m_screenCombo->clear();
 
     for (QScreen *s : QGuiApplication::screens()) {
+        const QSize phys = WallpaperManager::physicalResolutionForScreen(s);
         const QString label = QStringLiteral("%1 (%2x%3)")
                                   .arg(s->name())
-                                  .arg(s->size().width())
-                                  .arg(s->size().height());
+                                  .arg(phys.width())
+                                  .arg(phys.height());
         m_screenCombo->addItem(label, s->name());
     }
 
@@ -1287,11 +1357,10 @@ void MainWindow::refreshLibrary() {
     rebuildTagFilters();
     updateTabCounts();
     if (m_playlistBar) m_playlistBar->setLibraryItems(m_allItems);
-    if (m_workshopBrowser) {
-        QSet<QString> ids;
-        for (const auto &it : m_allItems) ids.insert(it.id);
-        m_workshopBrowser->setInstalledIds(ids);
-    }
+    QSet<QString> ids;
+    for (const auto &it : m_allItems) ids.insert(it.id);
+    if (m_discoverBrowser) m_discoverBrowser->setInstalledIds(ids);
+    if (m_workshopBrowser) m_workshopBrowser->setInstalledIds(ids);
     rebuildGrid();
 }
 
@@ -1414,8 +1483,12 @@ void MainWindow::rebuildGrid() {
     const int availW = qMax(360, (vpW > 200 ? vpW : width() - filterW - 342) - 36);
     m_lastViewportW = availW;
     constexpr int kSpacing = 10;
-    const int cols = qMax(2, (availW + kSpacing) / 186);
-    const int tileSize = qBound(148, (availW - (cols - 1) * kSpacing) / cols, 236);
+    const int sizeMode = m_manager ? qBound(0, m_manager->config().cardSizeMode, 2) : 1;
+    const int targetW = (sizeMode == 0) ? 140 : (sizeMode == 2 ? 248 : 186);
+    const int minTile = (sizeMode == 0) ? 116 : (sizeMode == 2 ? 204 : 148);
+    const int maxTile = (sizeMode == 0) ? 168 : (sizeMode == 2 ? 310 : 236);
+    const int cols = qMax(2, (availW + kSpacing) / targetW);
+    const int tileSize = qBound(minTile, (availW - (cols - 1) * kSpacing) / cols, maxTile);
 
     for (int i = startIdx; i < endIdx; ++i) {
         const int localIdx = i - startIdx;
@@ -1436,8 +1509,36 @@ void MainWindow::rebuildGrid() {
             onCardClicked(item);
             onToggleFavorite();
         });
+        connect(card, &WallpaperCard::openInWorkshopRequested, this, [this](const WallpaperItem &item) {
+            bool allDigits = !item.id.isEmpty();
+            for (const QChar c : item.id) {
+                if (!c.isDigit()) { allDigits = false; break; }
+            }
+            if (allDigits) {
+                openHostUrl(QUrl(QStringLiteral("steam://url/CommunityFilePage/") + item.id));
+            }
+        });
+        connect(card, &WallpaperCard::findRelatedRequested, this, [this](const WallpaperItem &item) {
+            WorkshopQuery q;
+            q.sort = QStringLiteral("trend");
+            if (!item.tags.isEmpty()) {
+                q.categoryTag = item.tags.first();
+            } else {
+                q.searchText = item.title;
+            }
+            switchPage(3);
+            m_workshopBrowser->applyExternalFilter(q);
+        });
+        connect(card, &WallpaperCard::playInWindowRequested, this, [this](const WallpaperItem &item) {
+            m_manager->openWallpaperInWindow(item, currentScreenConfig());
+        });
         connect(card, &WallpaperCard::openFolderRequested, this, [this](const WallpaperItem &item) {
             if (!item.dirPath.isEmpty()) openHostUrl(QUrl::fromLocalFile(item.dirPath));
+        });
+        connect(card, &WallpaperCard::cardSizeChanged, this, [this](int mode) {
+            m_manager->config().cardSizeMode = qBound(0, mode, 2);
+            m_manager->saveConfig();
+            rebuildGrid();
         });
         m_gridLayout->addWidget(card, localIdx / cols, localIdx % cols);
         m_cards.append(card);
@@ -2012,7 +2113,7 @@ void MainWindow::closeEvent(QCloseEvent *event) {
 
 void MainWindow::resizeEvent(QResizeEvent *event) {
     QMainWindow::resizeEvent(event);
-    if (!m_allItems.isEmpty() && m_currentTab != 2 && m_resizeTimer) {
+    if (!m_allItems.isEmpty() && (m_currentTab == 0 || m_currentTab == 1) && m_resizeTimer) {
         const int vpW = m_gridScroll->viewport()->width();
         if (qAbs(vpW - m_lastViewportW) > 12) {
             m_resizeTimer->start();

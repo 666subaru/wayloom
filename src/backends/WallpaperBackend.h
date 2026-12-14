@@ -4,6 +4,7 @@
 
 #include <QJsonObject>
 #include <QObject>
+#include <QRectF>
 #include <QSize>
 #include <QString>
 #include <QWidget>
@@ -30,6 +31,7 @@ public:
     virtual void setPlaybackSpeed(double speed) { Q_UNUSED(speed); }
     virtual void setFlipHorizontal(bool flip) { Q_UNUSED(flip); }
     virtual void setInteractive(bool interactive) { Q_UNUSED(interactive); }
+    virtual void setUvCrop(const QRectF &crop) { Q_UNUSED(crop); }
     virtual void applyCustomProperties(const QJsonObject &props) { Q_UNUSED(props); }
 
 Q_SIGNALS:

@@ -11,18 +11,30 @@
 #include <QJsonObject>
 #include <QMap>
 #include <QObject>
+#include <QPointer>
 #include <QScreen>
 #include <QTimer>
+#include <QVector>
 
 namespace wayloom {
+
+class ProtonGlCanvas;
 
 struct ActiveScreenSession {
     LayerHostWindow *hostWindow = nullptr;
     WallpaperBackend *backend = nullptr;
+    QPointer<ProtonGlCanvas> mirrorCanvas; // Non-null when mirroring another screen's ProtonBridgeBackend
+    QString mirrorSourceScreen;            // Screen owning the backend when mirrored
     WallpaperItem item;
     BackendMode resolvedMode = BackendMode::Auto;
     bool effectivelyPaused = false;
     bool fpsThrottled = false;
+};
+
+struct PlaylistRunner {
+    QTimer *timer = nullptr;
+    int currentIndex = -1;
+    bool advanceDeferred = false;
 };
 
 class WallpaperManager : public QObject {
@@ -43,11 +55,22 @@ public:
     void applyQualityPreset(const QString &preset);
     void restartActiveProtonSessions();
 
+    // Multi-monitor display modes & profiles
+    static QSize physicalResolutionForScreen(QScreen *screen);
+    DisplayMode displayMode() const { return m_config.displayMode; }
+    void setDisplayMode(DisplayMode mode);
+    bool saveMonitorProfile(const QString &name);
+    bool loadMonitorProfile(const QString &name);
+    void deleteMonitorProfile(const QString &name);
+
     BackendMode resolveBackendMode(const WallpaperItem &item, BackendMode requested) const;
     QString resolvePreferredGpuPciId() const;
     bool applyWallpaper(QScreen *screen, const WallpaperItem &item, const ScreenWallpaperConfig &cfg);
     void stopScreen(const QString &screenName);
     void stopAll();
+
+    // Floating preview window ("Play in Window")
+    void openWallpaperInWindow(const WallpaperItem &item, const ScreenWallpaperConfig &cfg);
 
     void setPausedAll(bool paused);
     void reapplyPowerPolicy();
@@ -60,31 +83,53 @@ public:
     void setInteractive(const QString &screenName, bool interactive);
     void applyCustomProperties(const QString &screenName, const QString &itemKey, const QJsonObject &props);
 
-    // Playlist engine
-    void startPlaylist(const QString &screenName);
-    void stopPlaylist();
-    void updatePlaylistTimer();
-    void nextPlaylistItem();
-    bool isPlaylistRunning() const { return m_playlistTimer->isActive(); }
+    // Per-monitor & synchronized playlist engine
+    bool isPlaylistSyncedAllScreens() const;
+    QString playlistKeyForScreen(const QString &screenName) const;
+    PlaylistConfig &playlistConfigForScreen(const QString &screenName);
+    const PlaylistConfig &playlistConfigForScreen(const QString &screenName) const;
+    void setPlaylistSyncAllScreens(bool syncAll);
+    void startPlaylist(const QString &screenName = {});
+    void stopPlaylist(const QString &screenName = {});
+    void stopAllPlaylists();
+    void updatePlaylistTimer(const QString &screenName = {});
+    void nextPlaylistItem(const QString &screenName = {});
+    bool isPlaylistRunning(const QString &screenName = {}) const;
 
     void restoreSavedWallpapers();
+    void restoreSavedWallpapersDeferred();
     QString activeBackendLabel(const QString &screenName) const;
     QString activeProtonName(const QString &screenName = {}) const;
     WallpaperItem activeWallpaper(const QString &screenName) const;
+    bool isScreenMuted(const QString &screenName) const;
 
 Q_SIGNALS:
     void statusChanged(const QString &message);
     void errorOccurred(const QString &error);
-    void playlistStateChanged(bool running, int currentIndex);
+    void playlistStateChanged(const QString &screenKey, bool running, int currentIndex);
     void activeWallpaperChanged(const QString &screenName, const wayloom::WallpaperItem &item);
+    void displayModeChanged(wayloom::DisplayMode mode);
 
 private Q_SLOTS:
     void onPowerMonitorTick();
-    void onPlaylistTimerTick();
+    void onScreenAdded(QScreen *screen);
+    void onRestoreReadinessTick();
 
 private:
-    void advancePlaylist(bool manual);
-    bool isPlaylistScreenBlocked() const;
+    bool applySingleScreen(QScreen *screen,
+                           const WallpaperItem &item,
+                           const ScreenWallpaperConfig &cfg,
+                           const QRectF &uvCrop,
+                           bool forceMuted = false,
+                           const QSize &overrideRenderSize = {});
+    bool applySharedAcrossAllScreens(const WallpaperItem &item, const ScreenWallpaperConfig &cfg);
+    QRectF computeStretchCrop(QScreen *screen, const QList<QScreen *> &allScreens) const;
+    QSize computeCappedPixelSize(QScreen *screen) const;
+    void advancePlaylistKey(const QString &plKey, bool manual);
+    bool isPlaylistKeyBlocked(const QString &plKey) const;
+    bool isPipeWireReady() const;
+    void restoreSingleScreenFromConfig(QScreen *scr);
+
     EnvironmentStatus m_env;
     SystemHardwareProfile m_hw;
     AppConfig m_config;
@@ -97,10 +142,13 @@ private:
     bool m_pausedByFullscreen = false;
     bool m_pausedBySession = false;
 
-    QTimer *m_playlistTimer = nullptr;
-    QString m_playlistScreen;
-    int m_playlistIndex = -1;
-    bool m_playlistAdvanceDeferred = false;
+    QMap<QString, PlaylistRunner> m_playlistRunners;
+
+    // Deferred boot/autostart restore state
+    QTimer *m_restoreTimer = nullptr;
+    int m_restoreAttempts = 0;
+    bool m_restoreCompleted = false;
+    bool m_restoreRequested = false;
 };
 
 } // namespace wayloom

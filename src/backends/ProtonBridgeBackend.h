@@ -27,6 +27,7 @@ public:
     void submitFrame(const CapturedFrame &frame, bool clearOverlay = true);
     void setScaleMode(ScaleMode mode);
     void setFlipHorizontal(bool flip);
+    void setUvCrop(const QRectF &crop);
     void setOverlayMessage(const QString &msg);
 
 Q_SIGNALS:
@@ -55,6 +56,7 @@ private:
     QOpenGLShaderProgram *m_shader = nullptr;
     ScaleMode m_scaleMode = ScaleMode::Fill;
     bool m_flipHorizontal = false;
+    QRectF m_uvCrop{0.0, 0.0, 1.0, 1.0};
     QString m_overlayMsg;
 };
 
@@ -84,6 +86,7 @@ public:
     void setPlaybackSpeed(double speed) override;
     void setFlipHorizontal(bool flip) override;
     void setInteractive(bool interactive) override;
+    void setUvCrop(const QRectF &crop) override;
     void applyCustomProperties(const QJsonObject &props) override;
 
     // For automated verification / external cursor forwarding
@@ -96,13 +99,16 @@ public:
     static QString logFilePath();
     static QString appLogFilePath();
     static QString isolatedCompatDataPath();
-    static QString isolatedCompatDataPath(const ProtonRuntime &rt);
-    static void cleanupIsolatedPrefix(const EnvironmentStatus &env, const QString &preferredProton = {});
+    static QString isolatedCompatDataPath(const ProtonRuntime &rt, const QString &screenSlug = {});
+    static void cleanupIsolatedPrefix(const EnvironmentStatus &env,
+                                      const QString &preferredProton = {},
+                                      const QString &targetCompatDir = {});
     static bool sceneContainsVideoTexture(const QString &wallpaperDir);
     static QString prepareColorFixedMfMediaEngine(const ProtonRuntime &rt, const QString &compatDir);
 
 Q_SIGNALS:
     void frameCaptured(int width, int height, double nonBlackPercent);
+    void frameUpdated(const wayloom::CapturedFrame &frame, bool clearOverlay);
 
 private Q_SLOTS:
     void onCaptureTick();
@@ -166,6 +172,7 @@ private:
     QVector<qint64> m_frozenPids;
     bool m_audioMuteTarget = false;
     bool m_audioMutePending = false;
+    int m_lastMutedLogState = -1;
     bool m_propsDeferredWhileFrozen = false;
     QSet<QString> m_mdmpSnapshot;
     QString m_forcedRuntimeScript;
