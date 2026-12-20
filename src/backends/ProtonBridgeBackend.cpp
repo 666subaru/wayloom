@@ -237,8 +237,14 @@ void ProtonGlCanvas::paintGL() {
                 if (fAspect > wAspect) sy = wAspect / fAspect;
                 else sx = fAspect / wAspect;
             } else if (m_scaleMode == ScaleMode::Fill) {
-                if (fAspect > wAspect) sx = fAspect / wAspect;
-                else sy = wAspect / fAspect;
+                const float aspectDiff = qMax(fAspect / wAspect, wAspect / fAspect);
+                // For modest aspect differences (e.g. 16:9 scene on a 16:10 display, 1.11x),
+                // fill edge-to-edge without cropping so corner clocks/dates never overflow off-screen.
+                // Larger mismatches (e.g. 21:9 ultrawide or portrait vs landscape) still center-crop cleanly.
+                if (aspectDiff > 1.16f) {
+                    if (fAspect > wAspect) sx = fAspect / wAspect;
+                    else sy = wAspect / fAspect;
+                }
             }
         }
 

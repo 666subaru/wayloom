@@ -106,7 +106,7 @@ int main(int argc, char *argv[]) {
 
     QApplication app(argc, argv);
     app.setApplicationName(QStringLiteral("Wayloom"));
-    app.setApplicationVersion(QStringLiteral("0.5.0"));
+    app.setApplicationVersion(QStringLiteral("0.5.1"));
     app.setOrganizationName(QStringLiteral("Wayloom"));
     app.setWindowIcon(QIcon(QStringLiteral(":/icons/wayloom.png")));
     app.setQuitOnLastWindowClosed(false);

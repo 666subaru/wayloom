@@ -12,6 +12,7 @@
 #include <QFileInfo>
 #include <QGuiApplication>
 #include <QRandomGenerator>
+#include <QRegularExpression>
 #include <QVBoxLayout>
 #include <QWidget>
 #include <algorithm>
@@ -298,6 +299,80 @@ QSize WallpaperManager::physicalResolutionForScreen(QScreen *screen) {
     return screen->size() * screen->devicePixelRatio();
 }
 
+QSize WallpaperManager::detectSceneProjectionSize(const WallpaperItem &item) {
+    if (item.dirPath.isEmpty()) {
+        return {};
+    }
+    const QStringList candidates = {
+        item.dirPath + QStringLiteral("/scene.json"),
+        item.dirPath + QStringLiteral("/scene.pkg")
+    };
+    static const QRegularExpression hwRe(QStringLiteral(
+        R"("orthogonalprojection"\s*:\s*\{[^}]{0,256}?"height"\s*:\s*(\d+)[^}]{0,256}?"width"\s*:\s*(\d+))"));
+    static const QRegularExpression whRe(QStringLiteral(
+        R"("orthogonalprojection"\s*:\s*\{[^}]{0,256}?"width"\s*:\s*(\d+)[^}]{0,256}?"height"\s*:\s*(\d+))"));
+
+    for (const QString &path : candidates) {
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly)) {
+            continue;
+        }
+        // scene.json sits near the start of scene.pkg; scanning up to 1 MB is sub-millisecond
+        const QByteArray raw = f.read(1024 * 1024);
+        const int idx = raw.indexOf("orthogonalprojection");
+        if (idx < 0) {
+            continue;
+        }
+        const QString slice = QString::fromLatin1(raw.mid(qMax(0, idx - 2), qMin(512, raw.size() - qMax(0, idx - 2))));
+        int w = 0, h = 0;
+        if (const auto m = hwRe.match(slice); m.hasMatch()) {
+            h = m.captured(1).toInt();
+            w = m.captured(2).toInt();
+        } else if (const auto m = whRe.match(slice); m.hasMatch()) {
+            w = m.captured(1).toInt();
+            h = m.captured(2).toInt();
+        }
+        if (w >= 320 && h >= 240 && w <= 16384 && h <= 16384) {
+            return QSize(w, h);
+        }
+    }
+    return {};
+}
+
+QSize WallpaperManager::adjustRenderSizeForScene(const QSize &baseSize,
+                                                 const WallpaperItem &item,
+                                                 bool preferSceneAspect) const {
+    if (!baseSize.isValid() || item.type != WallpaperType::Scene) {
+        return baseSize;
+    }
+    const QSize proj = detectSceneProjectionSize(item);
+    if (!proj.isValid()) {
+        return baseSize;
+    }
+    const double projAspect = static_cast<double>(proj.width()) / static_cast<double>(proj.height());
+    const double baseAspect = static_cast<double>(baseSize.width()) / static_cast<double>(baseSize.height());
+    if (projAspect < 0.4 || projAspect > 4.0) {
+        return baseSize;
+    }
+    const double ratio = qMax(projAspect / baseAspect, baseAspect / projAspect);
+    // When a Scene wallpaper's authored aspect ratio differs modestly from the output
+    // (e.g. 16:9 scene on a 16:10 monitor, ratio=1.111) or in Clone mode across mixed-aspect
+    // monitors, render at the scene's native aspect ratio so Wallpaper Engine never pre-crops
+    // corner clocks/dates/visualizers before Wayloom's GPU canvas displays it.
+    if (ratio > 1.015 && (preferSceneAspect || ratio <= 1.22)) {
+        int w = baseSize.width();
+        int h = qRound(static_cast<double>(w) / projAspect);
+        if (h > 1600) {
+            h = 1600;
+            w = qRound(static_cast<double>(h) * projAspect);
+        }
+        w = qBound(640, (w / 2) * 2, 2560);
+        h = qBound(360, (h / 2) * 2, 1600);
+        return QSize(w, h);
+    }
+    return baseSize;
+}
+
 QSize WallpaperManager::computeCappedPixelSize(QScreen *screen) const {
     if (!screen) {
         return QSize(1920, 1080);
@@ -390,7 +465,10 @@ bool WallpaperManager::applySingleScreen(QScreen *screen,
         host->presentOnBackground();
     }
 
-    const QSize targetPx = overrideRenderSize.isValid() ? overrideRenderSize : computeCappedPixelSize(screen);
+    QSize targetPx = overrideRenderSize.isValid() ? overrideRenderSize : computeCappedPixelSize(screen);
+    if (!overrideRenderSize.isValid() && mode == BackendMode::ProtonBridge) {
+        targetPx = adjustRenderSizeForScene(targetPx, item, false);
+    }
     if (!backend->start(item, targetPx)) {
         if (host) {
             host->close();
@@ -453,13 +531,35 @@ bool WallpaperManager::applySharedAcrossAllScreens(const WallpaperItem &item, co
         spanSz.setHeight(qMax(720, (spanSz.height() / 2) * 2));
         sharedRenderSize = spanSz;
     } else {
-        // Clone mode: render at largest screen resolution (capped cleanly)
+        // Clone mode: use the highest sharpness width (capped at 2560) while preserving the
+        // wallpaper's authored aspect ratio (or the primary screen's aspect ratio when screens
+        // have mixed ratios like 16:9 + 16:10) so corner clocks/dates are never double-cropped.
+        int maxW = sharedRenderSize.width();
+        int maxH = sharedRenderSize.height();
+        const double primaryAspect = static_cast<double>(sharedRenderSize.width()) /
+                                     static_cast<double>(qMax(1, sharedRenderSize.height()));
+        bool mixedAspects = false;
         for (QScreen *s : screens) {
             const QSize sz = computeCappedPixelSize(s);
-            if (sz.width() * sz.height() > sharedRenderSize.width() * sharedRenderSize.height()) {
-                sharedRenderSize = sz;
+            if (sz.width() > maxW) maxW = sz.width();
+            if (sz.height() > maxH) maxH = sz.height();
+            const double a = static_cast<double>(sz.width()) / static_cast<double>(qMax(1, sz.height()));
+            if (qMax(a / primaryAspect, primaryAspect / a) > 1.02) {
+                mixedAspects = true;
             }
         }
+        if (mixedAspects) {
+            int w = qBound(640, (maxW / 2) * 2, 2560);
+            int h = qRound(static_cast<double>(w) / primaryAspect);
+            if (h > 1600) {
+                h = 1600;
+                w = qRound(static_cast<double>(h) * primaryAspect);
+            }
+            sharedRenderSize = QSize(qBound(640, (w / 2) * 2, 2560), qBound(360, (h / 2) * 2, 1600));
+        } else {
+            sharedRenderSize = QSize(qBound(640, (maxW / 2) * 2, 2560), qBound(360, (maxH / 2) * 2, 1600));
+        }
+        sharedRenderSize = adjustRenderSizeForScene(sharedRenderSize, item, mixedAspects);
     }
 
     const QRectF primaryCrop = isStretch ? computeStretchCrop(primary, screens) : QRectF(0.0, 0.0, 1.0, 1.0);

@@ -126,6 +126,10 @@ private:
     bool applySharedAcrossAllScreens(const WallpaperItem &item, const ScreenWallpaperConfig &cfg);
     QRectF computeStretchCrop(QScreen *screen, const QList<QScreen *> &allScreens) const;
     QSize computeCappedPixelSize(QScreen *screen) const;
+    static QSize detectSceneProjectionSize(const WallpaperItem &item);
+    QSize adjustRenderSizeForScene(const QSize &baseSize,
+                                   const WallpaperItem &item,
+                                   bool preferSceneAspect) const;
     void advancePlaylistKey(const QString &plKey, bool manual);
     bool isPlaylistKeyBlocked(const QString &plKey) const;
     bool isPipeWireReady() const;
