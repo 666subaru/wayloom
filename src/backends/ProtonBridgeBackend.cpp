@@ -1039,6 +1039,19 @@ void ProtonBridgeBackend::appendLog(const QString &text, bool parseStream) {
                 attachPipeWireNode(pm.captured(1).toUInt());
             }
         }
+
+        if (!m_wallpaperSurfaceReady && m_useHeadlessGamescope) {
+            if (trimmed.contains(QStringLiteral("wallpaper64.exe"), Qt::CaseInsensitive) ||
+                trimmed.contains(QStringLiteral("wallpaper32.exe"), Qt::CaseInsensitive) ||
+                trimmed.contains(QStringLiteral("webwallpaper"), Qt::CaseInsensitive)) {
+                m_seenWeExeInWsi = true;
+            }
+            if (m_seenWeExeInWsi &&
+                trimmed.contains(QStringLiteral("Created swapchain"), Qt::CaseInsensitive)) {
+                m_wallpaperSurfaceReady = true;
+                appendLog(QStringLiteral("[Wayloom][%1] Wallpaper Engine swapchain ready").arg(m_screenName), false);
+            }
+        }
     }
 }
 
@@ -1156,6 +1169,10 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
     m_receivedFrames = 0;
     m_visibleFrames = 0;
     m_lastMutedLogState = -1;
+    m_seenWeExeInWsi = false;
+    m_wallpaperSurfaceReady = false;
+    m_deferredPauseScheduled = false;
+    m_launchClock.start();
 
     const QString linuxTarget = !m_currentItem.projectJsonPath.isEmpty()
         ? m_currentItem.projectJsonPath
@@ -1176,6 +1193,9 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
     procEnv.insert(QStringLiteral("WINEPREFIX"), compatDir + QStringLiteral("/pfx"));
     procEnv.insert(QStringLiteral("WINEFSYNC"), QStringLiteral("1"));
     procEnv.insert(QStringLiteral("PROTON_NO_XIM"), QStringLiteral("1"));
+    // Disable GE-Proton / umu-protonfixes so it never pops up a GTK Zenity
+    // "Installing Game-Specific fixes, please wait..." dialog inside headless gamescope.
+    procEnv.insert(QStringLiteral("PROTONFIXES_DISABLE"), QStringLiteral("1"));
     QStringList dllOverrides;
     const QString existingOverrides = procEnv.value(QStringLiteral("WINEDLLOVERRIDES"));
     if (!existingOverrides.isEmpty()) {
@@ -1428,10 +1448,17 @@ void ProtonBridgeBackend::onCrashWatchTick() {
 }
 
 void ProtonBridgeBackend::handleCapturedFrame(const CapturedFrame &frame) {
-    // Allow startup frames through until at least one visible frame is painted even if
-    // fullscreen pause kicked in immediately during boot; freeze happens right after.
-    if ((m_paused && m_visibleFrames > 0) || !frame.valid()) {
+    // Allow startup frames through until Wallpaper Engine's real swapchain has painted
+    // visible frames even if pause kicked in during boot; freeze happens right after.
+    if ((m_paused && m_wallpaperSurfaceReady && m_visibleFrames >= 5) || !frame.valid()) {
         return;
+    }
+
+    if (!m_wallpaperSurfaceReady) {
+        if (!m_useHeadlessGamescope || m_env.gamescopePath.isEmpty() ||
+            (m_launchClock.isValid() && m_launchClock.elapsed() > 14000 && !findWallpaperProcessPids().isEmpty())) {
+            m_wallpaperSurfaceReady = true;
+        }
     }
 
     const uint8_t *px = reinterpret_cast<const uint8_t *>(frame.bgraData.constData());
@@ -1466,6 +1493,11 @@ void ProtonBridgeBackend::handleCapturedFrame(const CapturedFrame &frame) {
                       .arg(frame.width).arg(frame.height).arg(pct, 0, 'f', 1), false);
     }
 
+    // Ignore pre-launch Wine/Zenity/explorer splash frames before wallpaper64.exe creates its swapchain
+    if (!m_wallpaperSurfaceReady) {
+        return;
+    }
+
     const bool isVisible = pct > 0.5;
     if (isVisible) {
         ++m_visibleFrames;
@@ -1475,26 +1507,28 @@ void ProtonBridgeBackend::handleCapturedFrame(const CapturedFrame &frame) {
                           .arg(m_screenName).arg(frame.width).arg(frame.height).arg(pct, 0, 'f', 1), false);
             Q_EMIT statusMessage(QStringLiteral("[%1] Proton Köprüsü aktif (%2x%3)")
                                      .arg(m_screenName).arg(frame.width).arg(frame.height));
-            // If fullscreen pause was requested during startup, now that the desktop has a real
-            // visible frame painted, pause and freeze cleanly after a brief settle window.
-            if (m_paused && !m_stopping && m_bridgeProcess) {
-                QTimer::singleShot(1200, this, [this]() {
-                    if (m_paused && !m_stopping && m_bridgeProcess && m_frozenPids.isEmpty()) {
-                        sendControlCommand({QStringLiteral("-control"), QStringLiteral("pause"),
-                                            QStringLiteral("-location"), m_windowTitle});
-                        sendControlCommand({QStringLiteral("-control"), QStringLiteral("pause")});
-                        if (m_captureTimer && m_captureTimer->isActive()) {
-                            m_captureTimer->stop();
-                        }
-                        m_freezeTimer->start();
+        }
+        // If fullscreen pause was requested during startup, wait until Wallpaper Engine has
+        // presented several real frames so openWallpaper IPC finishes cleanly before SIGSTOP.
+        if (m_visibleFrames >= 5 && m_paused && !m_deferredPauseScheduled && !m_stopping && m_bridgeProcess) {
+            m_deferredPauseScheduled = true;
+            QTimer::singleShot(1500, this, [this]() {
+                if (m_paused && !m_stopping && m_bridgeProcess && m_frozenPids.isEmpty() &&
+                    m_wallpaperSurfaceReady && m_visibleFrames >= 5) {
+                    sendControlCommand({QStringLiteral("-control"), QStringLiteral("pause"),
+                                        QStringLiteral("-location"), m_windowTitle});
+                    sendControlCommand({QStringLiteral("-control"), QStringLiteral("pause")});
+                    if (m_captureTimer && m_captureTimer->isActive()) {
+                        m_captureTimer->stop();
                     }
-                });
-            }
+                    m_freezeTimer->start();
+                }
+            });
         }
     }
 
-    // Keep loading overlay visible while gamescope is only pushing black placeholder frames
-    const bool clearOverlay = (m_visibleFrames > 0) || (m_receivedFrames >= 45);
+    // Keep loading overlay visible until real Wallpaper Engine frames arrive
+    const bool clearOverlay = (m_visibleFrames > 0);
     m_canvas->submitFrame(frame, clearOverlay);
     {
         QMutexLocker lock(&m_snapshotMutex);
@@ -1928,7 +1962,7 @@ void ProtonBridgeBackend::setBridgeAudioStreamsMuted(bool mute) {
 }
 
 void ProtonBridgeBackend::onFreezeTimer() {
-    if (m_paused && !m_stopping && m_bridgeProcess && m_visibleFrames > 0) {
+    if (m_paused && !m_stopping && m_bridgeProcess && m_wallpaperSurfaceReady && m_visibleFrames >= 5) {
         freezeWallpaperProcesses(true);
     }
 }
@@ -1940,7 +1974,8 @@ void ProtonBridgeBackend::onAudioGuardTick() {
     }
     if (m_paused || m_muted) {
         setBridgeAudioStreamsMuted(true);
-        if (m_paused && m_visibleFrames > 0 && m_frozenPids.isEmpty() && !m_freezeTimer->isActive()) {
+        if (m_paused && m_wallpaperSurfaceReady && m_visibleFrames >= 5 &&
+            m_frozenPids.isEmpty() && !m_freezeTimer->isActive()) {
             freezeWallpaperProcesses(true);
         }
     } else {
@@ -1958,10 +1993,10 @@ void ProtonBridgeBackend::setPaused(bool paused) {
         setBridgeAudioStreamsMuted(true);
         m_audioGuardTimer->start();
 
-        // If the scene has not painted its first visible frame yet, keep audio muted but let
-        // Proton/wallpaper64.exe finish initializing before pausing/freezing with SIGSTOP.
-        if (m_visibleFrames <= 0) {
-            appendLog(QStringLiteral("[Wayloom][%1] Deferring pause/SIGSTOP until first visible frame renders (audio muted)")
+        // If Wallpaper Engine hasn't created its swapchain and painted visible frames yet,
+        // keep audio muted but let Proton/openWallpaper finish cleanly before pausing/SIGSTOP.
+        if (!m_wallpaperSurfaceReady || m_visibleFrames < 5) {
+            appendLog(QStringLiteral("[Wayloom][%1] Deferring pause/SIGSTOP until Wallpaper Engine renders (audio muted)")
                           .arg(m_screenName), false);
             return;
         }

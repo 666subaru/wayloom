@@ -208,6 +208,14 @@ MainWindow::MainWindow(WallpaperManager *manager, QWidget *parent)
     connect(m_manager, &WallpaperManager::errorOccurred, this, [this](const QString &err) {
         statusBar()->showMessage(QStringLiteral("Hata: ") + err, 10000);
     });
+    connect(m_manager, &WallpaperManager::userPauseChanged, this, [this](bool paused) {
+        m_allPaused = paused;
+        if (m_pauseBtn) {
+            m_pauseBtn->setText(m_allPaused ? L("btn.resume") : L("btn.pause"));
+            m_pauseBtn->setIcon(UiIcons::icon(
+                m_allPaused ? UiIcons::Name::Play : UiIcons::Name::Pause, QColor(0xc8, 0xd0, 0xdc), 14));
+        }
+    });
     connect(m_manager, &WallpaperManager::activeWallpaperChanged, this,
             [this](const QString &screenName, const WallpaperItem &item) {
                 QScreen *cur = selectedScreen();

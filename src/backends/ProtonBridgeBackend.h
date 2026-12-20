@@ -6,6 +6,7 @@
 #include "X11FrameCapturer.h"
 #include "core/ProtonFinder.h"
 
+#include <QElapsedTimer>
 #include <QMutex>
 #include <QOpenGLFunctions>
 #include <QOpenGLShaderProgram>
@@ -200,6 +201,10 @@ private:
     int m_pollAttempts = 0;
     int m_receivedFrames = 0;
     int m_visibleFrames = 0;
+    bool m_seenWeExeInWsi = false;
+    bool m_wallpaperSurfaceReady = false;
+    bool m_deferredPauseScheduled = false;
+    QElapsedTimer m_launchClock;
 };
 
 } // namespace wayloom

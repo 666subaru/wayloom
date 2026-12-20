@@ -530,6 +530,12 @@ bool WallpaperManager::applyWallpaper(QScreen *screen, const WallpaperItem &item
         return false;
     }
 
+    // Explicitly applying a wallpaper clears manual pause so the new wallpaper actually plays
+    if (m_pausedByUser) {
+        m_pausedByUser = false;
+        Q_EMIT userPauseChanged(false);
+    }
+
     if (m_config.displayMode == DisplayMode::Clone || m_config.displayMode == DisplayMode::Stretch) {
         return applySharedAcrossAllScreens(item, cfg);
     }
@@ -643,6 +649,7 @@ void WallpaperManager::openWallpaperInWindow(const WallpaperItem &item, const Sc
 
 void WallpaperManager::setPausedAll(bool paused) {
     m_pausedByUser = paused;
+    Q_EMIT userPauseChanged(paused);
     reapplyPowerPolicy();
 }
 

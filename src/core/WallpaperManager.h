@@ -109,6 +109,7 @@ Q_SIGNALS:
     void playlistStateChanged(const QString &screenKey, bool running, int currentIndex);
     void activeWallpaperChanged(const QString &screenName, const wayloom::WallpaperItem &item);
     void displayModeChanged(wayloom::DisplayMode mode);
+    void userPauseChanged(bool paused);
 
 private Q_SLOTS:
     void onPowerMonitorTick();
