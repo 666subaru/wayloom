@@ -24,7 +24,7 @@ public:
     void setLibraryItems(const QVector<WallpaperItem> &items);
     void setActiveScreenName(const QString &screenName);
     void addItem(const WallpaperItem &item);
-    void refreshThumbnails();
+    void refreshThumbnails(bool scrollToActive = false);
     void retranslateUi();
 
 Q_SIGNALS:
@@ -40,7 +40,7 @@ private Q_SLOTS:
     void onClear();
 
 private:
-    void updateActiveHighlight();
+    void updateActiveHighlight(bool scrollToActive = false);
 
     WallpaperManager *m_manager = nullptr;
     QVector<WallpaperItem> m_library;

@@ -11,11 +11,13 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFileInfo>
+#include <QFocusEvent>
 #include <QFormLayout>
 #include <QHBoxLayout>
 #include <QImage>
 #include <QImageReader>
 #include <QInputDialog>
+#include <QKeyEvent>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMetaObject>
@@ -32,6 +34,7 @@
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <atomic>
+#include <functional>
 #include <memory>
 
 namespace wayloom {
@@ -52,6 +55,8 @@ enum ThumbRole {
 
 class HorizontalThumbListView : public QListView {
 public:
+    std::function<void(const QModelIndex &)> onKeyActivate;
+
     explicit HorizontalThumbListView(QWidget *parent = nullptr)
         : QListView(parent) {
         setViewMode(QListView::IconMode);
@@ -61,7 +66,8 @@ public:
         setResizeMode(QListView::Adjust);
         setUniformItemSizes(true);
         setSpacing(4);
-        setSelectionMode(QAbstractItemView::NoSelection);
+        setFocusPolicy(Qt::StrongFocus);
+        setSelectionMode(QAbstractItemView::SingleSelection);
         setHorizontalScrollMode(QAbstractItemView::ScrollPerPixel);
         setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
@@ -71,6 +77,7 @@ public:
         setFixedHeight(46);
         setStyleSheet(QStringLiteral(
             "QListView { background:transparent; border:none; outline:none; }"
+            "QListView:focus { outline:none; }"
             "QListView::item { border:none; padding:0; margin:0; }"
             "QScrollBar:horizontal { height:5px; background:transparent; margin:0; }"
             "QScrollBar::handle:horizontal { background:#353c4a; border-radius:2px; min-width:28px; }"
@@ -78,6 +85,56 @@ public:
     }
 
 protected:
+    void focusInEvent(QFocusEvent *event) override {
+        QListView::focusInEvent(event);
+        if (model() && model()->rowCount() > 0) {
+            const bool tabEnter = (event->reason() == Qt::TabFocusReason ||
+                                   event->reason() == Qt::BacktabFocusReason);
+            const bool curVisible = currentIndex().isValid() && viewport() &&
+                                    viewport()->rect().intersects(visualRect(currentIndex()));
+            if (!currentIndex().isValid() || (tabEnter && !curVisible)) {
+                QModelIndex firstVis = indexAt(QPoint(8, viewport() ? viewport()->height() / 2 : 18));
+                if (firstVis.isValid() && viewport() && visualRect(firstVis).left() < spacing() &&
+                    firstVis.row() + 1 < model()->rowCount()) {
+                    const QModelIndex nextIdx = model()->index(firstVis.row() + 1, 0);
+                    const QRect nr = visualRect(nextIdx);
+                    if (nr.left() >= 0 && nr.right() <= viewport()->width()) {
+                        firstVis = nextIdx;
+                    }
+                }
+                if (!firstVis.isValid()) {
+                    firstVis = model()->index(0, 0);
+                }
+                if (auto *sm = selectionModel()) {
+                    sm->setCurrentIndex(firstVis, QItemSelectionModel::ClearAndSelect);
+                } else {
+                    setCurrentIndex(firstVis);
+                }
+            }
+        }
+        if (viewport()) viewport()->update();
+    }
+
+    void focusOutEvent(QFocusEvent *event) override {
+        QListView::focusOutEvent(event);
+        if (viewport()) viewport()->update();
+    }
+
+    void keyPressEvent(QKeyEvent *event) override {
+        if (event->modifiers() == Qt::NoModifier &&
+            (event->key() == Qt::Key_Space ||
+             event->key() == Qt::Key_Return ||
+             event->key() == Qt::Key_Enter)) {
+            const QModelIndex idx = currentIndex();
+            if (idx.isValid() && onKeyActivate) {
+                onKeyActivate(idx);
+                event->accept();
+                return;
+            }
+        }
+        QListView::keyPressEvent(event);
+    }
+
     void wheelEvent(QWheelEvent *event) override {
         if (auto *hbar = horizontalScrollBar()) {
             const int delta = (event->angleDelta().x() != 0)
@@ -117,6 +174,11 @@ QImage decodeScaledThumb(const QString &path, int targetW, int targetH) {
 
 class PlaylistThumbModel : public QAbstractListModel {
 public:
+    struct CachedThumb {
+        QPixmap pixmap;
+        quint64 epoch = 0;
+    };
+
     explicit PlaylistThumbModel(QObject *parent = nullptr)
         : QAbstractListModel(parent)
         , m_thumbCache(kThumbCacheCapacity)
@@ -147,63 +209,96 @@ public:
         m_activeNamedTitle = activeNamedTitle;
         m_showMature = showMature;
         m_activeKey = activeItemKey;
-        m_keyToRow.clear();
-        m_keyToRow.reserve(m_keys.size());
+        rebuildKeyIndex();
         m_pathToRows.clear();
-        for (int i = 0; i < m_keys.size(); ++i) {
-            m_keyToRow.insert(m_keys.at(i), i);
-        }
         endResetModel();
+    }
+
+    void updateDisplayFlags(bool showingNamed,
+                            const QString &activeNamedTitle,
+                            bool showMature) {
+        m_showingNamed = showingNamed;
+        m_activeNamedTitle = activeNamedTitle;
+        m_showMature = showMature;
+        if (!m_keys.isEmpty()) {
+            Q_EMIT dataChanged(index(0), index(m_keys.size() - 1));
+        }
     }
 
     int setActiveKey(const QString &newKey) {
         if (m_activeKey == newKey) {
-            return m_keyToRow.value(newKey, -1);
+            const auto rows = m_keyToRows.value(newKey);
+            return rows.isEmpty() ? -1 : rows.first();
         }
-        const int oldRow = m_activeKey.isEmpty() ? -1 : m_keyToRow.value(m_activeKey, -1);
+        const QVector<int> oldRows = m_activeKey.isEmpty() ? QVector<int>{} : m_keyToRows.value(m_activeKey);
         m_activeKey = newKey;
-        const int newRow = m_activeKey.isEmpty() ? -1 : m_keyToRow.value(m_activeKey, -1);
+        const QVector<int> newRows = m_activeKey.isEmpty() ? QVector<int>{} : m_keyToRows.value(m_activeKey);
 
-        if (oldRow >= 0 && oldRow < m_keys.size()) {
-            const QModelIndex idx = index(oldRow);
-            Q_EMIT dataChanged(idx, idx, {ActiveRole});
+        for (int r : oldRows) {
+            if (r >= 0 && r < m_keys.size()) {
+                const QModelIndex idx = index(r);
+                Q_EMIT dataChanged(idx, idx, {ActiveRole});
+            }
         }
-        if (newRow >= 0 && newRow < m_keys.size() && newRow != oldRow) {
-            const QModelIndex idx = index(newRow);
-            Q_EMIT dataChanged(idx, idx, {ActiveRole});
+        for (int r : newRows) {
+            if (r >= 0 && r < m_keys.size() && !oldRows.contains(r)) {
+                const QModelIndex idx = index(r);
+                Q_EMIT dataChanged(idx, idx, {ActiveRole});
+            }
         }
-        return newRow;
+        return newRows.isEmpty() ? -1 : newRows.first();
     }
 
-    void clearFailedPaths() {
+    int appendKey(const QString &key) {
+        const int row = m_keys.size();
+        beginInsertRows(QModelIndex(), row, row);
+        m_keys.append(key);
+        m_keyToRows[key].append(row);
+        endInsertRows();
+        return row;
+    }
+
+    void invalidateThumbCache() {
+        ++m_cacheEpoch;
         m_failedPaths.clear();
+        if (!m_keys.isEmpty()) {
+            Q_EMIT dataChanged(index(0), index(m_keys.size() - 1), {Qt::DecorationRole});
+        }
     }
 
-    void removeRowAt(int row) {
-        if (row < 0 || row >= m_keys.size()) return;
-        beginRemoveRows(QModelIndex(), row, row);
-        m_keys.removeAt(row);
-        m_keyToRow.clear();
-        m_keyToRow.reserve(m_keys.size());
-        for (int i = 0; i < m_keys.size(); ++i) {
-            m_keyToRow.insert(m_keys.at(i), i);
-        }
-        for (auto it = m_pathToRows.begin(); it != m_pathToRows.end();) {
-            auto &vec = it.value();
-            for (int i = vec.size() - 1; i >= 0; --i) {
-                if (vec.at(i) == row) {
-                    vec.removeAt(i);
-                } else if (vec.at(i) > row) {
-                    --vec[i];
+    int removeAllKey(const QString &key) {
+        if (key.isEmpty()) return 0;
+        int removed = 0;
+        for (int row = m_keys.size() - 1; row >= 0; --row) {
+            if (m_keys.at(row) != key) continue;
+            beginRemoveRows(QModelIndex(), row, row);
+            m_keys.removeAt(row);
+            for (auto it = m_pathToRows.begin(); it != m_pathToRows.end();) {
+                auto &vec = it.value();
+                for (int i = vec.size() - 1; i >= 0; --i) {
+                    if (vec.at(i) == row) {
+                        vec.removeAt(i);
+                    } else if (vec.at(i) > row) {
+                        --vec[i];
+                    }
+                }
+                if (vec.isEmpty()) {
+                    it = m_pathToRows.erase(it);
+                } else {
+                    ++it;
                 }
             }
-            if (vec.isEmpty()) {
-                it = m_pathToRows.erase(it);
-            } else {
-                ++it;
-            }
+            endRemoveRows();
+            ++removed;
         }
-        endRemoveRows();
+        if (removed > 0) {
+            rebuildKeyIndex();
+        }
+        return removed;
+    }
+
+    const QStringList &keys() const {
+        return m_keys;
     }
 
     int rowCount(const QModelIndex &parent = QModelIndex()) const override {
@@ -268,22 +363,40 @@ public:
         }
     }
 
-    const QPixmap *cachedThumb(const QString &previewPath) const {
-        return previewPath.isEmpty() ? nullptr : m_thumbCache.object(previewPath);
+    const QPixmap *cachedThumb(const QString &previewPath, bool *needsRefresh = nullptr) const {
+        if (previewPath.isEmpty()) {
+            if (needsRefresh) *needsRefresh = false;
+            return nullptr;
+        }
+        const CachedThumb *entry = m_thumbCache.object(previewPath);
+        if (!entry) {
+            if (needsRefresh) *needsRefresh = true;
+            return nullptr;
+        }
+        if (needsRefresh) {
+            *needsRefresh = (entry->epoch < m_cacheEpoch);
+        }
+        return &entry->pixmap;
     }
 
     void requestThumb(const QString &previewPath, int row, qreal dpr) {
-        if (previewPath.isEmpty() || m_thumbCache.contains(previewPath) || m_failedPaths.contains(previewPath)) {
+        if (previewPath.isEmpty() || m_failedPaths.contains(previewPath)) {
             return;
+        }
+        if (const CachedThumb *entry = m_thumbCache.object(previewPath)) {
+            if (entry->epoch >= m_cacheEpoch) {
+                return;
+            }
         }
         auto &rows = m_pathToRows[previewPath];
         if (!rows.contains(row)) {
             rows.append(row);
         }
-        if (m_pendingPaths.contains(previewPath)) {
+        if (m_pendingEpochs.value(previewPath, 0) >= m_cacheEpoch) {
             return;
         }
-        m_pendingPaths.insert(previewPath);
+        const quint64 reqEpoch = m_cacheEpoch;
+        m_pendingEpochs.insert(previewPath, reqEpoch);
 
         const int tw = qMax(42, qRound(42.0 * qBound(1.0, dpr, 2.0)));
         const int th = qMax(36, qRound(36.0 * qBound(1.0, dpr, 2.0)));
@@ -291,28 +404,48 @@ public:
         const auto alive = m_alive;
         QPointer<PlaylistThumbModel> guard(this);
 
-        m_pool.start([alive, guard, previewPath, tw, th, safeDpr]() {
+        m_pool.start([alive, guard, reqEpoch, previewPath, tw, th, safeDpr]() {
             if (!alive->load(std::memory_order_acquire)) return;
             QImage img = decodeScaledThumb(previewPath, tw, th);
             if (!alive->load(std::memory_order_acquire)) return;
-            QMetaObject::invokeMethod(guard, [alive, guard, previewPath, img, safeDpr]() {
+            QMetaObject::invokeMethod(guard, [alive, guard, reqEpoch, previewPath, img, safeDpr]() {
                 if (!alive->load(std::memory_order_acquire) || !guard) return;
-                guard->onThumbDecoded(previewPath, img, safeDpr);
+                guard->onThumbDecoded(reqEpoch, previewPath, img, safeDpr);
             }, Qt::QueuedConnection);
         });
     }
 
 private:
-    void onThumbDecoded(const QString &previewPath, const QImage &img, qreal dpr) {
-        m_pendingPaths.remove(previewPath);
-        if (img.isNull()) {
-            m_failedPaths.insert(previewPath);
-            m_pathToRows.remove(previewPath);
+    void rebuildKeyIndex() {
+        m_keyToRows.clear();
+        m_keyToRows.reserve(m_keys.size());
+        for (int i = 0; i < m_keys.size(); ++i) {
+            m_keyToRows[m_keys.at(i)].append(i);
+        }
+    }
+
+    void onThumbDecoded(quint64 epoch, const QString &previewPath, const QImage &img, qreal dpr) {
+        if (m_pendingEpochs.value(previewPath, 0) == epoch) {
+            m_pendingEpochs.remove(previewPath);
+        }
+        if (epoch < m_cacheEpoch) {
             return;
         }
-        auto *pm = new QPixmap(QPixmap::fromImage(img));
-        pm->setDevicePixelRatio(dpr);
-        m_thumbCache.insert(previewPath, pm);
+        if (img.isNull()) {
+            m_thumbCache.remove(previewPath);
+            m_failedPaths.insert(previewPath);
+            const QVector<int> rows = m_pathToRows.take(previewPath);
+            for (int r : rows) {
+                if (r >= 0 && r < m_keys.size()) {
+                    const QModelIndex idx = index(r);
+                    Q_EMIT dataChanged(idx, idx, {Qt::DecorationRole});
+                }
+            }
+            return;
+        }
+        auto *entry = new CachedThumb{QPixmap::fromImage(img), epoch};
+        entry->pixmap.setDevicePixelRatio(dpr);
+        m_thumbCache.insert(previewPath, entry);
 
         const QVector<int> rows = m_pathToRows.take(previewPath);
         for (int r : rows) {
@@ -326,14 +459,15 @@ private:
     const QVector<WallpaperItem> *m_library = nullptr;
     const QHash<QString, int> *m_libraryIndex = nullptr;
     QStringList m_keys;
-    QHash<QString, int> m_keyToRow;
+    QHash<QString, QVector<int>> m_keyToRows;
     bool m_showingNamed = false;
     QString m_activeNamedTitle;
     bool m_showMature = false;
     QString m_activeKey;
 
-    mutable QCache<QString, QPixmap> m_thumbCache;
-    QSet<QString> m_pendingPaths;
+    mutable QCache<QString, CachedThumb> m_thumbCache;
+    quint64 m_cacheEpoch = 1;
+    QHash<QString, quint64> m_pendingEpochs;
     QSet<QString> m_failedPaths;
     QHash<QString, QVector<int>> m_pathToRows;
     QThreadPool m_pool;
@@ -342,9 +476,10 @@ private:
 
 class PlaylistThumbDelegate : public QStyledItemDelegate {
 public:
-    explicit PlaylistThumbDelegate(PlaylistThumbModel *model, QObject *parent = nullptr)
+    explicit PlaylistThumbDelegate(PlaylistThumbModel *model, QListView *view, QObject *parent = nullptr)
         : QStyledItemDelegate(parent)
-        , m_model(model) {}
+        , m_model(model)
+        , m_view(view) {}
 
     QSize sizeHint(const QStyleOptionViewItem &, const QModelIndex &) const override {
         return QSize(kTileW, kTileH);
@@ -358,11 +493,13 @@ public:
         const QRectF r = QRectF(opt.rect).adjusted(0.5, 0.5, -0.5, -0.5);
         const bool isActive = idx.data(ActiveRole).toBool();
         const bool isHover = opt.state.testFlag(QStyle::State_MouseOver);
+        const bool isFocused = opt.state.testFlag(QStyle::State_HasFocus) ||
+                               (m_view && m_view->hasFocus() && m_view->currentIndex() == idx);
         const bool hideThumb = idx.data(HideThumbRole).toBool();
 
         QPainterPath clip;
         clip.addRoundedRect(r, 4.0, 4.0);
-        p->fillPath(clip, isActive ? QColor(0x1f, 0x24, 0x2e) : QColor(0x18, 0x1a, 0x1f));
+        p->fillPath(clip, (isActive || isFocused) ? QColor(0x1f, 0x24, 0x2e) : QColor(0x18, 0x1a, 0x1f));
 
         if (hideThumb) {
             p->setPen(QColor(0xd5, 0xdc, 0xe6));
@@ -373,12 +510,17 @@ public:
             p->drawText(r, Qt::AlignCenter, idx.data(HiddenLabelRole).toString());
         } else {
             const QString previewPath = idx.data(PreviewPathRole).toString();
-            const QPixmap *pm = m_model ? m_model->cachedThumb(previewPath) : nullptr;
+            bool needsRefresh = false;
+            const QPixmap *pm = m_model ? m_model->cachedThumb(previewPath, &needsRefresh) : nullptr;
             if (pm && !pm->isNull()) {
                 p->save();
                 p->setClipPath(clip);
                 p->drawPixmap(r.adjusted(1.0, 1.0, -1.0, -1.0).toRect(), *pm);
                 p->restore();
+                if (needsRefresh && m_model && !previewPath.isEmpty()) {
+                    const qreal dpr = p->device() ? p->device()->devicePixelRatioF() : 1.0;
+                    m_model->requestThumb(previewPath, idx.row(), dpr);
+                }
             } else {
                 if (m_model && !previewPath.isEmpty()) {
                     const qreal dpr = p->device() ? p->device()->devicePixelRatioF() : 1.0;
@@ -393,18 +535,33 @@ public:
             }
         }
 
-        if (isActive) {
+        if (isFocused) {
+            p->fillPath(clip, QColor(255, 255, 255, 22));
+            p->setBrush(Qt::NoBrush);
+            if (isActive) {
+                p->setPen(QPen(QColor(0x3b, 0x82, 0xf6), 2.0));
+                p->drawRoundedRect(r.adjusted(2.0, 2.0, -2.0, -2.0), 3.0, 3.0);
+            } else {
+                p->setPen(QPen(QColor(0x38, 0xbd, 0xf8), 1.5));
+                p->drawRoundedRect(r.adjusted(2.0, 2.0, -2.0, -2.0), 3.0, 3.0);
+            }
+            p->setPen(QPen(QColor(0xf8, 0xfa, 0xfc), 2.0));
+            p->drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 4.0, 4.0);
+        } else if (isActive) {
             p->setPen(QPen(isHover ? QColor(0x93, 0xc5, 0xfd) : QColor(0x5b, 0x9b, 0xf8), 2.0));
+            p->setBrush(Qt::NoBrush);
+            p->drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 4.0, 4.0);
         } else {
             p->setPen(QPen(isHover ? QColor(0x5b, 0x9b, 0xf8) : QColor(0x2b, 0x2f, 0x38), 1.0));
+            p->setBrush(Qt::NoBrush);
+            p->drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 4.0, 4.0);
         }
-        p->setBrush(Qt::NoBrush);
-        p->drawRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), 4.0, 4.0);
         p->restore();
     }
 
 private:
     PlaylistThumbModel *m_model = nullptr;
+    QListView *m_view = nullptr;
 };
 
 PlaylistBar::PlaylistBar(WallpaperManager *manager, QWidget *parent)
@@ -496,19 +653,22 @@ PlaylistBar::PlaylistBar(WallpaperManager *manager, QWidget *parent)
     m_thumbModel = new PlaylistThumbModel(this);
     m_thumbModel->setContext(&m_library, &m_libraryIndex);
 
-    m_thumbView = new HorizontalThumbListView(stripFrame);
+    auto *thumbView = new HorizontalThumbListView(stripFrame);
+    m_thumbView = thumbView;
     m_thumbView->setModel(m_thumbModel);
-    m_thumbView->setItemDelegate(new PlaylistThumbDelegate(m_thumbModel, m_thumbView));
+    m_thumbView->setItemDelegate(new PlaylistThumbDelegate(m_thumbModel, m_thumbView, m_thumbView));
     m_thumbView->setContextMenuPolicy(Qt::CustomContextMenu);
     m_thumbView->hide();
 
-    connect(m_thumbView, &QListView::clicked, this, [this](const QModelIndex &idx) {
+    auto activateIndex = [this](const QModelIndex &idx) {
         if (!idx.isValid()) return;
         const WallpaperItem found = m_thumbModel->itemAt(idx.row());
         if (found.isValid()) {
             Q_EMIT itemActivated(found);
         }
-    });
+    };
+    thumbView->onKeyActivate = activateIndex;
+    connect(m_thumbView, &QListView::clicked, this, activateIndex);
     connect(m_thumbView, &QListView::customContextMenuRequested, this, [this](const QPoint &pos) {
         if (m_renderedShowingNamed) return;
         const QModelIndex idx = m_thumbView->indexAt(pos);
@@ -517,15 +677,11 @@ PlaylistBar::PlaylistBar(WallpaperManager *manager, QWidget *parent)
         if (key.isEmpty()) return;
         m_manager->playlistConfigForScreen(m_screenName).items.removeAll(key);
         m_manager->saveConfig();
-        m_renderedKeys.removeAll(key);
-        if (m_renderedKeys.size() == m_thumbModel->rowCount() - 1) {
-            m_thumbModel->removeRowAt(idx.row());
-            const bool empty = (m_thumbModel->rowCount() == 0);
-            m_emptyHint->setVisible(empty);
-            m_thumbView->setVisible(!empty);
-        } else {
-            refreshThumbnails();
-        }
+        m_thumbModel->removeAllKey(key);
+        m_renderedKeys = m_thumbModel->keys();
+        const bool empty = (m_thumbModel->rowCount() == 0);
+        m_emptyHint->setVisible(empty);
+        m_thumbView->setVisible(!empty);
     });
 
     stripLay->addWidget(m_activeNamedBadge);
@@ -545,15 +701,17 @@ PlaylistBar::PlaylistBar(WallpaperManager *manager, QWidget *parent)
 
     connect(m_manager, &WallpaperManager::playlistStateChanged, this, [this](const QString &, bool, int) {
         const WallpaperItem active = m_manager->activeWallpaper(m_screenName);
+        const QString newKey = active.isValid() ? active.storageKey() : QString();
+        const bool activeChanged = (active.isValid() && newKey != m_activeItemKey);
         if (active.isValid()) {
-            m_activeItemKey = active.storageKey();
+            m_activeItemKey = newKey;
         }
         retranslateUi();
-        refreshThumbnails();
+        refreshThumbnails(activeChanged);
     });
     connect(m_manager, &WallpaperManager::displayModeChanged, this, [this](DisplayMode) {
         retranslateUi();
-        refreshThumbnails();
+        refreshThumbnails(false);
     });
     connect(m_manager, &WallpaperManager::hotkeysChanged, this, &PlaylistBar::retranslateUi);
     connect(m_manager, &WallpaperManager::activeWallpaperChanged, this, [this](const QString &scr, const WallpaperItem &item) {
@@ -561,7 +719,7 @@ PlaylistBar::PlaylistBar(WallpaperManager *manager, QWidget *parent)
             const QString key = item.storageKey();
             if (key != m_activeItemKey) {
                 m_activeItemKey = key;
-                updateActiveHighlight();
+                updateActiveHighlight(true);
             }
         }
     });
@@ -615,8 +773,8 @@ void PlaylistBar::setLibraryItems(const QVector<WallpaperItem> &items) {
         m_libraryIndex.insert(m_library.at(i).storageKey(), i);
     }
     ++m_libraryRevision;
-    if (m_thumbModel) m_thumbModel->clearFailedPaths();
-    refreshThumbnails();
+    if (m_thumbModel) m_thumbModel->invalidateThumbCache();
+    refreshThumbnails(false);
 }
 
 void PlaylistBar::setActiveScreenName(const QString &screenName) {
@@ -625,7 +783,7 @@ void PlaylistBar::setActiveScreenName(const QString &screenName) {
         const WallpaperItem active = m_manager->activeWallpaper(m_screenName);
         m_activeItemKey = active.isValid() ? active.storageKey() : QString();
         retranslateUi();
-        refreshThumbnails();
+        refreshThumbnails(false);
     }
 }
 
@@ -636,19 +794,37 @@ void PlaylistBar::addItem(const WallpaperItem &item) {
     if (!pc.items.contains(key)) {
         pc.items.append(key);
         m_manager->saveConfig();
-        refreshThumbnails();
+        const bool showingNamed = !m_manager->activeNamedPlaylist(m_screenName).isEmpty() &&
+                                  m_manager->config().playlist.savedPlaylists.contains(
+                                      m_manager->activeNamedPlaylist(m_screenName));
+        if (!showingNamed && !m_renderedShowingNamed && m_thumbModel &&
+            m_renderedKeys.size() == m_thumbModel->rowCount() &&
+            m_renderedKeys.size() + 1 == pc.items.size()) {
+            const int newRow = m_thumbModel->appendKey(key);
+            m_renderedKeys.append(key);
+            m_emptyHint->setVisible(false);
+            m_thumbView->setVisible(true);
+            m_thumbView->doItemsLayout();
+            m_thumbView->scrollTo(m_thumbModel->index(newRow), QAbstractItemView::EnsureVisible);
+        } else {
+            refreshThumbnails(false);
+            if (!showingNamed && m_thumbModel && m_thumbModel->rowCount() > 0) {
+                const int lastRow = m_thumbModel->rowCount() - 1;
+                m_thumbView->scrollTo(m_thumbModel->index(lastRow), QAbstractItemView::EnsureVisible);
+            }
+        }
     }
 }
 
-void PlaylistBar::updateActiveHighlight() {
+void PlaylistBar::updateActiveHighlight(bool scrollToActive) {
     if (!m_thumbModel || !m_thumbView) return;
     const int activeRow = m_thumbModel->setActiveKey(m_activeItemKey);
-    if (activeRow >= 0 && m_thumbView->isVisible()) {
+    if (scrollToActive && activeRow >= 0 && m_thumbView->isVisible()) {
         m_thumbView->scrollTo(m_thumbModel->index(activeRow), QAbstractItemView::EnsureVisible);
     }
 }
 
-void PlaylistBar::refreshThumbnails() {
+void PlaylistBar::refreshThumbnails(bool scrollToActive) {
     const QString activeNamed = m_manager->activeNamedPlaylist(m_screenName);
     const bool showingNamed = !activeNamed.isEmpty() &&
                               m_manager->config().playlist.savedPlaylists.contains(activeNamed);
@@ -657,21 +833,24 @@ void PlaylistBar::refreshThumbnails() {
                                  : m_manager->playlistConfigForScreen(m_screenName).items;
     const bool showMature = m_manager->config().filters.showMature;
 
+    const bool sameKeys = (m_renderedKeys == keys && m_thumbModel->rowCount() == keys.size());
     const bool unchanged = (m_renderedLibraryRev == m_libraryRevision &&
                             m_renderedShowingNamed == showingNamed &&
                             m_renderedNamedTitle == activeNamed &&
                             m_renderedShowMature == showMature &&
-                            m_renderedKeys == keys);
+                            sameKeys);
     if (unchanged) {
-        updateActiveHighlight();
+        updateActiveHighlight(scrollToActive);
         return;
     }
+
+    const bool switchedList = (m_renderedShowingNamed != showingNamed) ||
+                              (showingNamed && m_renderedNamedTitle != activeNamed);
 
     m_renderedLibraryRev = m_libraryRevision;
     m_renderedShowingNamed = showingNamed;
     m_renderedNamedTitle = activeNamed;
     m_renderedShowMature = showMature;
-    m_renderedKeys = keys;
 
     if (showingNamed) {
         m_activeNamedBadge->setText(QStringLiteral("▶ %1").arg(activeNamed));
@@ -681,6 +860,19 @@ void PlaylistBar::refreshThumbnails() {
         m_activeNamedBadge->hide();
     }
 
+    if (sameKeys && !switchedList) {
+        // In-place update (e.g. 18+ filter toggled or library refreshed): preserves scroll & focus!
+        m_thumbModel->updateDisplayFlags(showingNamed, activeNamed, showMature);
+        updateActiveHighlight(scrollToActive);
+        return;
+    }
+
+    const int prevScroll = m_thumbView->horizontalScrollBar()
+                               ? m_thumbView->horizontalScrollBar()->value()
+                               : 0;
+    const int prevCurRow = m_thumbView->currentIndex().row();
+
+    m_renderedKeys = keys;
     m_thumbModel->setEntries(keys, showingNamed, activeNamed, showMature, m_activeItemKey);
 
     const bool empty = keys.isEmpty();
@@ -689,8 +881,16 @@ void PlaylistBar::refreshThumbnails() {
 
     if (!empty) {
         const int activeRow = m_thumbModel->setActiveKey(m_activeItemKey);
-        if (activeRow >= 0) {
+        if ((scrollToActive || (switchedList && showingNamed)) && activeRow >= 0) {
             m_thumbView->scrollTo(m_thumbModel->index(activeRow), QAbstractItemView::EnsureVisible);
+        } else if (!switchedList) {
+            if (prevCurRow >= 0 && prevCurRow < keys.size()) {
+                m_thumbView->setCurrentIndex(m_thumbModel->index(prevCurRow));
+            }
+            if (auto *hbar = m_thumbView->horizontalScrollBar()) {
+                m_thumbView->doItemsLayout();
+                hbar->setValue(qMin(prevScroll, hbar->maximum()));
+            }
         }
     }
 }
