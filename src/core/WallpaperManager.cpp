@@ -48,6 +48,7 @@ WallpaperManager::WallpaperManager(QObject *parent)
     connect(m_restoreTimer, &QTimer::timeout, this, &WallpaperManager::onRestoreReadinessTick);
 
     connect(qApp, &QGuiApplication::screenAdded, this, &WallpaperManager::onScreenAdded);
+    connect(qApp, &QGuiApplication::screenRemoved, this, &WallpaperManager::onScreenRemoved);
 }
 
 WallpaperManager::~WallpaperManager() {
@@ -86,8 +87,9 @@ void WallpaperManager::restartActiveProtonSessions() {
     if (m_config.displayMode != DisplayMode::PerMonitor) {
         for (auto it = m_sessions.constBegin(); it != m_sessions.constEnd(); ++it) {
             if (it.value().backend && it.value().resolvedMode == BackendMode::ProtonBridge && it.value().item.isValid()) {
+                const WallpaperItem itemCopy = it.value().item;
                 const ScreenWallpaperConfig cfg = m_config.screens.value(it.key());
-                applySharedAcrossAllScreens(it.value().item, cfg);
+                applySharedAcrossAllScreens(itemCopy, cfg);
                 return;
             }
         }
@@ -412,8 +414,8 @@ QRectF WallpaperManager::computeStretchCrop(QScreen *screen, const QList<QScreen
 }
 
 bool WallpaperManager::applySingleScreen(QScreen *screen,
-                                         const WallpaperItem &item,
-                                         const ScreenWallpaperConfig &cfg,
+                                         WallpaperItem item,
+                                         ScreenWallpaperConfig cfg,
                                          const QRectF &uvCrop,
                                          bool forceMuted,
                                          const QSize &overrideRenderSize) {
@@ -502,7 +504,7 @@ bool WallpaperManager::applySingleScreen(QScreen *screen,
     return true;
 }
 
-bool WallpaperManager::applySharedAcrossAllScreens(const WallpaperItem &item, const ScreenWallpaperConfig &cfg) {
+bool WallpaperManager::applySharedAcrossAllScreens(WallpaperItem item, ScreenWallpaperConfig cfg) {
     const QList<QScreen *> screens = QGuiApplication::screens();
     if (screens.isEmpty() || !item.isValid()) {
         return false;
@@ -567,7 +569,8 @@ bool WallpaperManager::applySharedAcrossAllScreens(const WallpaperItem &item, co
         return false;
     }
 
-    auto primaryIt = m_sessions.find(primary->name());
+    const QString primaryName = primary->name();
+    auto primaryIt = m_sessions.find(primaryName);
     if (primaryIt == m_sessions.end()) {
         return false;
     }
@@ -587,7 +590,7 @@ bool WallpaperManager::applySharedAcrossAllScreens(const WallpaperItem &item, co
             mirror->setScaleMode(cfg.scaleMode);
             mirror->setFlipHorizontal(cfg.flipHorizontal);
             mirror->setUvCrop(crop);
-            mirror->setOverlayMessage(QStringLiteral("Proton Köprüsü aynalanıyor (%1)...").arg(primary->name()));
+            mirror->setOverlayMessage(QStringLiteral("Proton Köprüsü aynalanıyor (%1)...").arg(primaryName));
             connect(protonPrimary, &ProtonBridgeBackend::frameUpdated,
                     mirror, &ProtonGlCanvas::submitFrame);
 
@@ -600,7 +603,7 @@ bool WallpaperManager::applySharedAcrossAllScreens(const WallpaperItem &item, co
             mSession.hostWindow = host;
             mSession.backend = nullptr;
             mSession.mirrorCanvas = mirror;
-            mSession.mirrorSourceScreen = primary->name();
+            mSession.mirrorSourceScreen = primaryName;
             mSession.item = item;
             mSession.resolvedMode = BackendMode::ProtonBridge;
             m_sessions.insert(sName, mSession);
@@ -630,6 +633,10 @@ bool WallpaperManager::applyWallpaper(QScreen *screen, const WallpaperItem &item
         return false;
     }
 
+    // Snapshot by value before stopScreen/stopAll/config mutations can invalidate caller references
+    const WallpaperItem itemCopy = item;
+    const ScreenWallpaperConfig cfgCopy = cfg;
+
     // Explicitly applying a wallpaper clears manual pause so the new wallpaper actually plays
     if (m_pausedByUser) {
         m_pausedByUser = false;
@@ -637,10 +644,10 @@ bool WallpaperManager::applyWallpaper(QScreen *screen, const WallpaperItem &item
     }
 
     if (m_config.displayMode == DisplayMode::Clone || m_config.displayMode == DisplayMode::Stretch) {
-        return applySharedAcrossAllScreens(item, cfg);
+        return applySharedAcrossAllScreens(itemCopy, cfgCopy);
     }
 
-    const bool ok = applySingleScreen(screen, item, cfg, QRectF(0.0, 0.0, 1.0, 1.0));
+    const bool ok = applySingleScreen(screen, itemCopy, cfgCopy, QRectF(0.0, 0.0, 1.0, 1.0));
     if (ok) {
         reapplyPowerPolicy();
     }
@@ -648,7 +655,9 @@ bool WallpaperManager::applyWallpaper(QScreen *screen, const WallpaperItem &item
 }
 
 void WallpaperManager::stopScreen(const QString &screenName) {
-    auto it = m_sessions.find(screenName);
+    // Copy key before m_sessions.erase(it) in case caller passed a reference to a map key
+    const QString nameCopy = screenName;
+    auto it = m_sessions.find(nameCopy);
     if (it == m_sessions.end()) {
         return;
     }
@@ -660,7 +669,7 @@ void WallpaperManager::stopScreen(const QString &screenName) {
     if (session.backend) {
         QStringList dependents;
         for (auto mit = m_sessions.constBegin(); mit != m_sessions.constEnd(); ++mit) {
-            if (mit.value().mirrorSourceScreen == screenName) {
+            if (mit.value().mirrorSourceScreen == nameCopy) {
                 dependents.append(mit.key());
             }
         }
@@ -681,6 +690,8 @@ void WallpaperManager::stopScreen(const QString &screenName) {
 }
 
 void WallpaperManager::stopAll() {
+    ++m_sharedHotplugEpoch;
+    m_pendingSharedItem = WallpaperItem{};
     const QStringList keys = m_sessions.keys();
     for (const QString &k : keys) {
         stopScreen(k);
@@ -1221,7 +1232,9 @@ void WallpaperManager::reapplyPowerPolicy() {
             : QStringLiteral("Tam ekran uygulama kapandı — duvar kağıdı devam ediyor."));
     }
 
-    // Resume any deferred playlists whose screens are no longer blocked
+    // Resume any deferred playlists whose screens are no longer blocked.
+    // Collect keys first because advancePlaylistKey() can re-enter reapplyPowerPolicy() or mutate m_playlistRunners.
+    QStringList readyPlaylistKeys;
     for (auto it = m_playlistRunners.begin(); it != m_playlistRunners.end(); ++it) {
         const QString plKey = it.key();
         if (it->advanceDeferred && it->timer && it->timer->isActive() && !isPlaylistKeyBlocked(plKey)) {
@@ -1230,8 +1243,11 @@ void WallpaperManager::reapplyPowerPolicy() {
                                            ? m_config.playlist
                                            : playlistConfigForScreen(plKey);
             it->timer->start(qMax(1, pc.intervalMinutes) * 60 * 1000);
-            advancePlaylistKey(plKey, false);
+            readyPlaylistKeys.append(plKey);
         }
+    }
+    for (const QString &plKey : readyPlaylistKeys) {
+        advancePlaylistKey(plKey, false);
     }
 }
 
@@ -1356,21 +1372,91 @@ void WallpaperManager::onScreenAdded(QScreen *screen) {
     if (!screen) return;
     // Delay briefly so Wayland compositor finishes configuring the new output's geometry/scale
     QPointer<QScreen> scrPtr(screen);
-    QTimer::singleShot(1000, this, [this, scrPtr]() {
-        if (!scrPtr) return;
-        if (m_config.displayMode == DisplayMode::Clone || m_config.displayMode == DisplayMode::Stretch) {
-            // Re-attach mirrors / recompute Stretch crops across all screens
+    if (m_config.displayMode == DisplayMode::Clone || m_config.displayMode == DisplayMode::Stretch) {
+        const quint64 epoch = ++m_sharedHotplugEpoch;
+        QTimer::singleShot(1000, this, [this, scrPtr, epoch]() {
+            if (!scrPtr || m_sharedHotplugEpoch != epoch) return;
+            if (m_config.displayMode != DisplayMode::Clone && m_config.displayMode != DisplayMode::Stretch) return;
+            // Re-attach mirrors / recompute Stretch crops across all screens.
+            // Copy item & cfg by value BEFORE applySharedAcrossAllScreens() calls stopAll() and erases m_sessions!
             for (auto it = m_sessions.constBegin(); it != m_sessions.constEnd(); ++it) {
                 if (it->item.isValid()) {
+                    const WallpaperItem itemCopy = it->item;
                     const ScreenWallpaperConfig cfg = m_config.screens.value(it.key());
-                    applySharedAcrossAllScreens(it->item, cfg);
+                    applySharedAcrossAllScreens(itemCopy, cfg);
                     return;
                 }
             }
-        } else if (m_restoreRequested && !m_sessions.contains(scrPtr->name())) {
+            if (m_pendingSharedItem.isValid()) {
+                const WallpaperItem itemCopy = m_pendingSharedItem;
+                const ScreenWallpaperConfig cfgCopy = m_pendingSharedCfg;
+                applySharedAcrossAllScreens(itemCopy, cfgCopy);
+            }
+        });
+        return;
+    }
+
+    QTimer::singleShot(1000, this, [this, scrPtr]() {
+        if (!scrPtr) return;
+        if (m_config.displayMode == DisplayMode::PerMonitor &&
+            m_restoreRequested && !m_sessions.contains(scrPtr->name())) {
             restoreSingleScreenFromConfig(scrPtr);
         }
     });
+}
+
+void WallpaperManager::onScreenRemoved(QScreen *screen) {
+    if (!screen) return;
+    const QString removedName = screen->name();
+    const auto it = m_sessions.constFind(removedName);
+    if (it == m_sessions.constEnd()) {
+        return;
+    }
+
+    WallpaperItem sharedItem;
+    ScreenWallpaperConfig sharedCfg;
+    const bool isSharedMode =
+        (m_config.displayMode == DisplayMode::Clone || m_config.displayMode == DisplayMode::Stretch);
+    if (isSharedMode && it->item.isValid()) {
+        sharedItem = it->item;
+        sharedCfg = m_config.screens.value(removedName);
+    }
+
+    stopScreen(removedName);
+
+    if (!isSharedMode || !sharedItem.isValid()) {
+        return;
+    }
+
+    const bool needReattach =
+        (m_config.displayMode == DisplayMode::Stretch) ||
+        m_sessions.isEmpty() ||
+        (screen == QGuiApplication::primaryScreen());
+
+    if (needReattach) {
+        m_pendingSharedItem = sharedItem;
+        m_pendingSharedCfg = sharedCfg;
+        const quint64 epoch = ++m_sharedHotplugEpoch;
+        const QList<QScreen *> remaining = QGuiApplication::screens();
+        bool hasOtherScreen = false;
+        for (QScreen *s : remaining) {
+            if (s && s != screen) {
+                hasOtherScreen = true;
+                break;
+            }
+        }
+        if (hasOtherScreen) {
+            QTimer::singleShot(300, this, [this, epoch]() {
+                if (m_sharedHotplugEpoch != epoch || !m_pendingSharedItem.isValid()) return;
+                if (!QGuiApplication::screens().isEmpty() &&
+                    (m_config.displayMode == DisplayMode::Clone || m_config.displayMode == DisplayMode::Stretch)) {
+                    const WallpaperItem itemCopy = m_pendingSharedItem;
+                    const ScreenWallpaperConfig cfgCopy = m_pendingSharedCfg;
+                    applySharedAcrossAllScreens(itemCopy, cfgCopy);
+                }
+            });
+        }
+    }
 }
 
 QString WallpaperManager::activeBackendLabel(const QString &screenName) const {

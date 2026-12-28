@@ -114,16 +114,17 @@ Q_SIGNALS:
 private Q_SLOTS:
     void onPowerMonitorTick();
     void onScreenAdded(QScreen *screen);
+    void onScreenRemoved(QScreen *screen);
     void onRestoreReadinessTick();
 
 private:
     bool applySingleScreen(QScreen *screen,
-                           const WallpaperItem &item,
-                           const ScreenWallpaperConfig &cfg,
+                           WallpaperItem item,
+                           ScreenWallpaperConfig cfg,
                            const QRectF &uvCrop,
                            bool forceMuted = false,
                            const QSize &overrideRenderSize = {});
-    bool applySharedAcrossAllScreens(const WallpaperItem &item, const ScreenWallpaperConfig &cfg);
+    bool applySharedAcrossAllScreens(WallpaperItem item, ScreenWallpaperConfig cfg);
     QRectF computeStretchCrop(QScreen *screen, const QList<QScreen *> &allScreens) const;
     QSize computeCappedPixelSize(QScreen *screen) const;
     static QSize detectSceneProjectionSize(const WallpaperItem &item);
@@ -154,6 +155,11 @@ private:
     int m_restoreAttempts = 0;
     bool m_restoreCompleted = false;
     bool m_restoreRequested = false;
+
+    // Hotplug re-attach state for Clone/Stretch modes
+    quint64 m_sharedHotplugEpoch = 0;
+    WallpaperItem m_pendingSharedItem;
+    ScreenWallpaperConfig m_pendingSharedCfg;
 };
 
 } // namespace wayloom

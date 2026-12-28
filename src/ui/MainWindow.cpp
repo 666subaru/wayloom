@@ -1368,7 +1368,8 @@ bool MainWindow::isItemAllowedByAgeFilter(const WallpaperItem &item) const {
 
 void MainWindow::onSetAgeRatingOverride(const WallpaperItem &item, int ratingOverride) {
     if (!m_manager || !item.isValid()) return;
-    const QString key = itemKey(item);
+    const WallpaperItem itemCopy = item;
+    const QString key = itemKey(itemCopy);
     auto &overrides = m_manager->config().ageRatingOverrides;
 
     if (ratingOverride < 0) {
@@ -1383,7 +1384,7 @@ void MainWindow::onSetAgeRatingOverride(const WallpaperItem &item, int ratingOve
     }
     m_manager->saveConfig();
 
-    WallpaperItem updated = item;
+    WallpaperItem updated = itemCopy;
     for (WallpaperItem &it : m_allItems) {
         if (itemKey(it) == key) {
             applyAgeRatingOverride(it);
@@ -2086,12 +2087,13 @@ void MainWindow::clearInspector() {
 }
 
 void MainWindow::onCardClicked(const WallpaperItem &item) {
-    m_selectedItem = item;
-    const QString selKey = itemKey(item);
+    const WallpaperItem itemCopy = item;
+    m_selectedItem = itemCopy;
+    const QString selKey = itemKey(itemCopy);
     for (WallpaperCard *c : m_cards) {
         c->setSelected(itemKey(c->item()) == selKey);
     }
-    updateInspector(item);
+    updateInspector(itemCopy);
 }
 
 void MainWindow::updateInspector(const WallpaperItem &item) {

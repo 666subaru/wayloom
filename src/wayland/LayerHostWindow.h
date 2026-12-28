@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QPointer>
 #include <QScreen>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -31,7 +32,7 @@ private:
     void configureWaylandLayer();
     void applyInputPassThrough();
 
-    QScreen *m_screen = nullptr;
+    QPointer<QScreen> m_screen;
     QVBoxLayout *m_layout = nullptr;
     QWidget *m_content = nullptr;
     bool m_configured = false;
