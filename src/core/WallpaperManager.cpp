@@ -478,7 +478,7 @@ bool WallpaperManager::applySingleScreen(QScreen *screen,
         return false;
     }
 
-    const QString itemKey = !item.dirPath.isEmpty() ? item.dirPath : item.filePath;
+    const QString itemKey = item.storageKey();
     if (m_config.wallpaperProperties.contains(itemKey)) {
         backend->applyCustomProperties(m_config.wallpaperProperties.value(itemKey));
     }
@@ -491,7 +491,7 @@ bool WallpaperManager::applySingleScreen(QScreen *screen,
     m_sessions.insert(screenName, session);
 
     ScreenWallpaperConfig persisted = cfg;
-    persisted.wallpaperDir = item.dirPath;
+    persisted.wallpaperDir = item.projectJsonPath.isEmpty() ? QString() : item.dirPath;
     persisted.filePath = item.filePath;
     m_config.screens.insert(screenName, persisted);
     saveConfig();
@@ -606,7 +606,7 @@ bool WallpaperManager::applySharedAcrossAllScreens(const WallpaperItem &item, co
             m_sessions.insert(sName, mSession);
 
             ScreenWallpaperConfig persisted = cfg;
-            persisted.wallpaperDir = item.dirPath;
+            persisted.wallpaperDir = item.projectJsonPath.isEmpty() ? QString() : item.dirPath;
             persisted.filePath = item.filePath;
             m_config.screens.insert(sName, persisted);
             Q_EMIT activeWallpaperChanged(sName, item);
@@ -741,7 +741,7 @@ void WallpaperManager::openWallpaperInWindow(const WallpaperItem &item, const Sc
         win->close();
         return;
     }
-    const QString itemKey = !item.dirPath.isEmpty() ? item.dirPath : item.filePath;
+    const QString itemKey = item.storageKey();
     if (m_config.wallpaperProperties.contains(itemKey)) {
         backend->applyCustomProperties(m_config.wallpaperProperties.value(itemKey));
     }
@@ -866,7 +866,7 @@ void WallpaperManager::applyCustomProperties(const QString &screenName,
     for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it) {
         if (!it->backend) continue;
         if (m_config.displayMode == DisplayMode::PerMonitor && it.key() != screenName) continue;
-        const QString activeKey = !it->item.dirPath.isEmpty() ? it->item.dirPath : it->item.filePath;
+        const QString activeKey = it->item.storageKey();
         if (activeKey == itemKey) {
             it->backend->applyCustomProperties(props);
         }

@@ -240,7 +240,7 @@ MainWindow::MainWindow(WallpaperManager *manager, QWidget *parent)
 }
 
 QString MainWindow::itemKey(const WallpaperItem &item) const {
-    return !item.dirPath.isEmpty() ? item.dirPath : item.filePath;
+    return item.storageKey();
 }
 
 void MainWindow::setupUi() {

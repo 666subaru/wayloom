@@ -114,7 +114,7 @@ PlaylistBar::PlaylistBar(WallpaperManager *manager, QWidget *parent)
     });
     connect(m_manager, &WallpaperManager::activeWallpaperChanged, this, [this](const QString &scr, const WallpaperItem &item) {
         if (m_manager->isPlaylistSyncedAllScreens() || scr == m_screenName || m_screenName.isEmpty()) {
-            const QString key = !item.dirPath.isEmpty() ? item.dirPath : item.filePath;
+            const QString key = item.storageKey();
             if (key != m_activeItemKey) {
                 m_activeItemKey = key;
                 refreshThumbnails();
@@ -152,16 +152,14 @@ void PlaylistBar::setActiveScreenName(const QString &screenName) {
     if (m_screenName != screenName) {
         m_screenName = screenName;
         const WallpaperItem active = m_manager->activeWallpaper(m_screenName);
-        m_activeItemKey = active.isValid()
-                              ? (!active.dirPath.isEmpty() ? active.dirPath : active.filePath)
-                              : QString();
+        m_activeItemKey = active.isValid() ? active.storageKey() : QString();
         retranslateUi();
         refreshThumbnails();
     }
 }
 
 void PlaylistBar::addItem(const WallpaperItem &item) {
-    const QString key = !item.dirPath.isEmpty() ? item.dirPath : item.filePath;
+    const QString key = item.storageKey();
     if (key.isEmpty()) return;
     PlaylistConfig &pc = m_manager->playlistConfigForScreen(m_screenName);
     if (!pc.items.contains(key)) {
@@ -193,8 +191,7 @@ void PlaylistBar::refreshThumbnails() {
         const QString key = keys.at(i);
         WallpaperItem found;
         for (const auto &it : m_library) {
-            const QString k = !it.dirPath.isEmpty() ? it.dirPath : it.filePath;
-            if (k == key) {
+            if (it.storageKey() == key) {
                 found = it;
                 break;
             }

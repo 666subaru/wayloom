@@ -73,6 +73,17 @@ struct WallpaperItem {
     bool isValid() const {
         return !id.isEmpty() && (!filePath.isEmpty() || !projectJsonPath.isEmpty());
     }
+
+    // Unique persistent identifier for config maps (favorites, ageRatingOverrides, properties, playlists):
+    // - Wallpapers with project.json keep dirPath (100% compatible with existing configs).
+    // - Standalone single video files (no project.json) use filePath so multiple videos in the same
+    //   custom folder never collide on their shared parent directory.
+    QString storageKey() const {
+        if (!projectJsonPath.isEmpty() && !dirPath.isEmpty()) {
+            return dirPath;
+        }
+        return !filePath.isEmpty() ? filePath : dirPath;
+    }
 };
 
 inline QString wallpaperTypeToString(WallpaperType type) {

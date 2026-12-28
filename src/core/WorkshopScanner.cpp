@@ -222,8 +222,8 @@ WallpaperItem WorkshopScanner::createFromVideoFile(const QString &videoPath) con
     item.id = QStringLiteral("local_") + QString::number(qHash(fi.canonicalFilePath()), 16);
     item.title = fi.completeBaseName();
     item.type = WallpaperType::Video;
-    item.detectedAgeRating = AgeRating::Everyone;
-    item.ageRating = AgeRating::Everyone;
+    item.detectedAgeRating = inferAgeRating(QString(), item.title, item.tags, WallpaperSource::LocalCustom);
+    item.ageRating = item.detectedAgeRating;
     item.ageRatingOverridden = false;
     item.source = WallpaperSource::LocalCustom;
     item.dirPath = fi.absolutePath();
