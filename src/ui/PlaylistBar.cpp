@@ -173,7 +173,11 @@ void PlaylistBar::addItem(const WallpaperItem &item) {
 
 void PlaylistBar::refreshThumbnails() {
     while (QLayoutItem *child = m_thumbsLayout->takeAt(0)) {
-        if (child->widget()) child->widget()->deleteLater();
+        if (auto *w = child->widget()) {
+            w->hide();
+            w->setParent(nullptr);
+            w->deleteLater();
+        }
         delete child;
     }
 
@@ -209,7 +213,12 @@ void PlaylistBar::refreshThumbnails() {
                 "QPushButton { padding:0; border:1px solid #2b2f38; border-radius:4px; background:#181a1f; }"
                 "QPushButton:hover { border-color:#5b9bf8; }"));
 
-        if (found.isValid() && !found.previewPath.isEmpty() && QFileInfo::exists(found.previewPath)) {
+        const bool hideThumb = !m_manager->config().filters.showMature &&
+                               found.isValid() &&
+                               (found.ageRating == AgeRating::Mature || found.ageRating == AgeRating::Unknown);
+        if (hideThumb) {
+            btn->setText(found.ageRating == AgeRating::Mature ? QStringLiteral("18+") : QStringLiteral("?"));
+        } else if (found.isValid() && !found.previewPath.isEmpty() && QFileInfo::exists(found.previewPath)) {
             QPixmap px(found.previewPath);
             if (!px.isNull()) {
                 btn->setIcon(QIcon(px.scaled(42, 38, Qt::KeepAspectRatioByExpanding, Qt::SmoothTransformation)));

@@ -89,6 +89,16 @@ AppConfig ConfigManager::load() {
         if (v.isString()) cfg.favorites.insert(v.toString());
     }
 
+    const QJsonObject ageOverrides = root.value(QStringLiteral("ageRatingOverrides")).toObject();
+    for (auto it = ageOverrides.begin(); it != ageOverrides.end(); ++it) {
+        if (it.value().isString()) {
+            const AgeRating parsed = ageRatingFromString(it.value().toString());
+            if (parsed != AgeRating::Unknown) {
+                cfg.ageRatingOverrides.insert(it.key(), parsed);
+            }
+        }
+    }
+
     const QJsonObject wpProps = root.value(QStringLiteral("wallpaperProperties")).toObject();
     for (auto it = wpProps.begin(); it != wpProps.end(); ++it) {
         if (it.value().isObject()) {
@@ -210,6 +220,14 @@ bool ConfigManager::save(const AppConfig &config) {
     QJsonArray favs;
     for (const QString &f : config.favorites) favs.append(f);
     root.insert(QStringLiteral("favorites"), favs);
+
+    QJsonObject ageOverrides;
+    for (auto it = config.ageRatingOverrides.begin(); it != config.ageRatingOverrides.end(); ++it) {
+        if (it.value() != AgeRating::Unknown) {
+            ageOverrides.insert(it.key(), ageRatingToString(it.value()));
+        }
+    }
+    root.insert(QStringLiteral("ageRatingOverrides"), ageOverrides);
 
     QJsonObject wpProps;
     for (auto it = config.wallpaperProperties.begin(); it != config.wallpaperProperties.end(); ++it) {

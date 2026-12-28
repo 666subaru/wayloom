@@ -28,6 +28,7 @@ Q_SIGNALS:
     void findRelatedRequested(const WallpaperItem &item);
     void playInWindowRequested(const WallpaperItem &item);
     void cardSizeChanged(int sizeMode);
+    void ageRatingOverrideRequested(const WallpaperItem &item, int ratingOverride); // -1=reset, else AgeRating int
 
 protected:
     void paintEvent(QPaintEvent *event) override;

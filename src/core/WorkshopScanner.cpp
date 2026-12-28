@@ -200,7 +200,9 @@ WallpaperItem WorkshopScanner::parseDirectory(const QString &dirPath, WallpaperS
         }
     }
 
-    item.ageRating = inferAgeRating(item.contentRatingRaw, item.title, item.tags);
+    item.detectedAgeRating = inferAgeRating(item.contentRatingRaw, item.title, item.tags, source);
+    item.ageRating = item.detectedAgeRating;
+    item.ageRatingOverridden = false;
     item.sizeBytes = computeDirectorySizeQuick(item.dirPath);
 
     const QJsonObject general = obj.value(QStringLiteral("general")).toObject();
@@ -220,7 +222,9 @@ WallpaperItem WorkshopScanner::createFromVideoFile(const QString &videoPath) con
     item.id = QStringLiteral("local_") + QString::number(qHash(fi.canonicalFilePath()), 16);
     item.title = fi.completeBaseName();
     item.type = WallpaperType::Video;
+    item.detectedAgeRating = AgeRating::Everyone;
     item.ageRating = AgeRating::Everyone;
+    item.ageRatingOverridden = false;
     item.source = WallpaperSource::LocalCustom;
     item.dirPath = fi.absolutePath();
     item.filePath = fi.canonicalFilePath();

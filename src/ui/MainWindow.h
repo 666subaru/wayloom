@@ -64,6 +64,7 @@ private Q_SLOTS:
     void onOpenSettings();
     void onResetCustomProperties();
     void onCopyPropertiesJson();
+    void onSetAgeRatingOverride(const WallpaperItem &item, int ratingOverride);
 
 private:
     void setupUi();
@@ -73,7 +74,11 @@ private:
     void rebuildTagFilters();
     void rebuildCustomPropertiesUi(const WallpaperItem &item);
     void updateInspector(const WallpaperItem &item);
+    void clearInspector();
     void syncInspectorToActiveWallpaper();
+    void applyAgeRatingOverride(WallpaperItem &item) const;
+    void applyAgeRatingOverrides(QVector<WallpaperItem> &items) const;
+    bool isItemAllowedByAgeFilter(const WallpaperItem &item) const;
     void updateTabCounts();
     void loadFilterUiFromConfig();
     void saveFilterUiToConfig();
@@ -155,6 +160,11 @@ private:
     QLabel *m_titleLabel = nullptr;
     QLabel *m_metaLabel = nullptr;
     QLabel *m_tagsBadgeLabel = nullptr;
+    QWidget *m_ageOverrideBar = nullptr;
+    QLabel *m_ageOverrideLbl = nullptr;
+    QPushButton *m_markEveryoneBtn = nullptr;
+    QPushButton *m_markMatureBtn = nullptr;
+    QPushButton *m_resetAgeBtn = nullptr;
     QPushButton *m_applyBtn = nullptr;
     QPushButton *m_favBtn = nullptr;
     QPushButton *m_openDirBtn = nullptr;

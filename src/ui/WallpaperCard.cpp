@@ -36,8 +36,9 @@ QString localizedAgeName(AgeRating r) {
     case AgeRating::Everyone: return L("age.everyone");
     case AgeRating::Questionable: return L("age.questionable");
     case AgeRating::Mature: return L("age.mature");
+    case AgeRating::Unknown: return L("age.unknown");
     }
-    return L("age.everyone");
+    return L("age.unknown");
 }
 } // namespace
 
@@ -50,11 +51,17 @@ WallpaperCard::WallpaperCard(const WallpaperItem &item, bool favorite, int tileS
     setFixedSize(tileSize, tileSize);
     setCursor(Qt::PointingHandCursor);
     setMouseTracking(true);
-    setToolTip(QStringLiteral("%1\n%2 • %3 • %4")
-                   .arg(m_item.title,
-                        localizedTypeName(m_item.type),
-                        localizedAgeName(m_item.ageRating),
-                        formatFileSize(m_item.sizeBytes)));
+    QString tip = QStringLiteral("%1\n%2 • %3 • %4")
+                      .arg(m_item.title,
+                           localizedTypeName(m_item.type),
+                           localizedAgeName(m_item.ageRating),
+                           formatFileSize(m_item.sizeBytes));
+    if (m_item.ageRating == AgeRating::Unknown) {
+        tip += QLatin1Char('\n') + L("age.unknown_hint");
+    } else if (m_item.ageRatingOverridden) {
+        tip += QStringLiteral(" (%1)").arg(L("age.manual_tag"));
+    }
+    setToolTip(tip);
 
     m_hoverAnim->setDuration(150);
     m_hoverAnim->setEasingCurve(QEasingCurve::OutCubic);
@@ -214,6 +221,16 @@ void WallpaperCard::paintEvent(QPaintEvent *) {
         p.setPen(Qt::white);
         p.drawText(r18Rect, Qt::AlignCenter, QStringLiteral("18+"));
         rightX -= 28;
+    } else if (m_item.ageRating == AgeRating::Unknown) {
+        const QString unkTxt = L("age.badge_unknown");
+        const int uw = qMax(26, tfm.horizontalAdvance(unkTxt) + 10);
+        const QRectF unkRect(rightX - uw, r.top() + 6, uw, 16);
+        p.setPen(QPen(QColor(0xf5, 0x9e, 0x0b, 220), 1.0));
+        p.setBrush(QColor(146, 64, 14, 232));
+        p.drawRoundedRect(unkRect, 4, 4);
+        p.setPen(QColor(0xfe, 0xf3, 0xc7));
+        p.drawText(unkRect, Qt::AlignCenter, unkTxt);
+        rightX -= (uw + 4);
     }
     if (!m_item.properties.isEmpty()) {
         const QRectF gearRect(rightX - 16, r.top() + 6, 16, 16);
@@ -331,6 +348,20 @@ void WallpaperCard::contextMenuEvent(QContextMenuEvent *event) {
 
     menu.addSeparator();
 
+    auto *ageMenu = menu.addMenu(UiIcons::icon(UiIcons::Name::Tag, ink, 14), L("ctx.set_age_rating"));
+    ageMenu->setStyleSheet(menuStyle);
+    auto *ageEveryoneAct = ageMenu->addAction(L("age.everyone"));
+    ageEveryoneAct->setCheckable(true);
+    ageEveryoneAct->setChecked(m_item.ageRating == AgeRating::Everyone);
+    auto *ageMatureAct = ageMenu->addAction(L("age.mature"));
+    ageMatureAct->setCheckable(true);
+    ageMatureAct->setChecked(m_item.ageRating == AgeRating::Mature);
+    QAction *ageResetAct = nullptr;
+    if (m_item.ageRatingOverridden) {
+        ageMenu->addSeparator();
+        ageResetAct = ageMenu->addAction(L("ctx.age_reset"));
+    }
+
     auto *viewMenu = menu.addMenu(UiIcons::icon(UiIcons::Name::Grid, ink, 14), L("ctx.view"));
     viewMenu->setStyleSheet(menuStyle);
     auto *szSmall = viewMenu->addAction(L("ctx.size_small"));
@@ -346,6 +377,17 @@ void WallpaperCard::contextMenuEvent(QContextMenuEvent *event) {
     connect(relatedAct, &QAction::triggered, this, [this]() { Q_EMIT findRelatedRequested(m_item); });
     connect(playWinAct, &QAction::triggered, this, [this]() { Q_EMIT playInWindowRequested(m_item); });
     connect(openAct, &QAction::triggered, this, [this]() { Q_EMIT openFolderRequested(m_item); });
+    connect(ageEveryoneAct, &QAction::triggered, this, [this]() {
+        Q_EMIT ageRatingOverrideRequested(m_item, static_cast<int>(AgeRating::Everyone));
+    });
+    connect(ageMatureAct, &QAction::triggered, this, [this]() {
+        Q_EMIT ageRatingOverrideRequested(m_item, static_cast<int>(AgeRating::Mature));
+    });
+    if (ageResetAct) {
+        connect(ageResetAct, &QAction::triggered, this, [this]() {
+            Q_EMIT ageRatingOverrideRequested(m_item, -1);
+        });
+    }
     connect(szSmall, &QAction::triggered, this, [this]() { Q_EMIT cardSizeChanged(0); });
     connect(szMed, &QAction::triggered, this, [this]() { Q_EMIT cardSizeChanged(1); });
     connect(szLarge, &QAction::triggered, this, [this]() { Q_EMIT cardSizeChanged(2); });

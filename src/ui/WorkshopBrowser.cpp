@@ -37,8 +37,9 @@ QString wsAgeLabel(AgeRating r) {
     case AgeRating::Everyone: return L("age.everyone");
     case AgeRating::Questionable: return L("age.questionable");
     case AgeRating::Mature: return L("age.mature");
+    case AgeRating::Unknown: return L("age.unknown");
     }
-    return L("age.everyone");
+    return L("age.unknown");
 }
 } // namespace
 
@@ -646,6 +647,8 @@ void WorkshopBrowser::onPageLoaded(const QVector<WorkshopRemoteItem> &items,
 void WorkshopBrowser::rebuildGrid() {
     for (WorkshopTile *t : m_tiles) {
         m_gridLayout->removeWidget(t);
+        t->hide();
+        t->setParent(nullptr);
         t->deleteLater();
     }
     m_tiles.clear();

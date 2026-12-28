@@ -229,7 +229,10 @@ MainWindow::MainWindow(WallpaperManager *manager, QWidget *parent)
                             break;
                         }
                     }
-                    onCardClicked(resolved);
+                    applyAgeRatingOverride(resolved);
+                    if (isItemAllowedByAgeFilter(resolved)) {
+                        onCardClicked(resolved);
+                    }
                 }
             });
     connect(qApp, &QGuiApplication::screenAdded, this, &MainWindow::populateScreens);
@@ -691,6 +694,55 @@ void MainWindow::setupUi() {
     m_tagsBadgeLabel->setStyleSheet(QStringLiteral("font-size:11px; color:#7eb6ff;"));
     dLayout->addWidget(m_tagsBadgeLabel);
 
+    // Manual age-rating override bar (shown for unrated or user-marked wallpapers; never edits project.json)
+    m_ageOverrideBar = new QWidget(detailInner);
+    auto *ageBarLay = new QHBoxLayout(m_ageOverrideBar);
+    ageBarLay->setContentsMargins(0, 2, 0, 2);
+    ageBarLay->setSpacing(5);
+    m_ageOverrideLbl = new QLabel(m_ageOverrideBar);
+    m_ageOverrideLbl->setStyleSheet(QStringLiteral("color:#f59e0b; font-size:11px; font-weight:600;"));
+    m_markEveryoneBtn = new QPushButton(m_ageOverrideBar);
+    m_markEveryoneBtn->setFixedHeight(24);
+    m_markEveryoneBtn->setCheckable(true);
+    m_markEveryoneBtn->setStyleSheet(QStringLiteral(
+        "QPushButton { background:#21252e; border:1px solid #303642; border-radius:4px; padding:2px 8px; font-size:11px; color:#cfd5df; }"
+        "QPushButton:hover { background:#2b313e; color:#ffffff; }"
+        "QPushButton:checked { background:#1d4ed8; border-color:#3b82f6; color:#ffffff; }"));
+    m_markMatureBtn = new QPushButton(m_ageOverrideBar);
+    m_markMatureBtn->setFixedHeight(24);
+    m_markMatureBtn->setCheckable(true);
+    m_markMatureBtn->setStyleSheet(QStringLiteral(
+        "QPushButton { background:#21252e; border:1px solid #303642; border-radius:4px; padding:2px 8px; font-size:11px; color:#cfd5df; }"
+        "QPushButton:hover { background:#3a2024; color:#ffb3ba; }"
+        "QPushButton:checked { background:#991b1b; border-color:#dc2626; color:#ffffff; }"));
+    m_resetAgeBtn = new QPushButton(m_ageOverrideBar);
+    m_resetAgeBtn->setObjectName(QStringLiteral("GhostBtn"));
+    m_resetAgeBtn->setFixedHeight(24);
+    m_resetAgeBtn->setIcon(UiIcons::icon(UiIcons::Name::Reset, ghostInk, 12));
+    m_resetAgeBtn->setIconSize(QSize(12, 12));
+    connect(m_markEveryoneBtn, &QPushButton::clicked, this, [this]() {
+        if (m_selectedItem.isValid()) {
+            onSetAgeRatingOverride(m_selectedItem, static_cast<int>(AgeRating::Everyone));
+        }
+    });
+    connect(m_markMatureBtn, &QPushButton::clicked, this, [this]() {
+        if (m_selectedItem.isValid()) {
+            onSetAgeRatingOverride(m_selectedItem, static_cast<int>(AgeRating::Mature));
+        }
+    });
+    connect(m_resetAgeBtn, &QPushButton::clicked, this, [this]() {
+        if (m_selectedItem.isValid()) {
+            onSetAgeRatingOverride(m_selectedItem, -1);
+        }
+    });
+    ageBarLay->addWidget(m_ageOverrideLbl);
+    ageBarLay->addWidget(m_markEveryoneBtn);
+    ageBarLay->addWidget(m_markMatureBtn);
+    ageBarLay->addWidget(m_resetAgeBtn);
+    ageBarLay->addStretch(1);
+    m_ageOverrideBar->hide();
+    dLayout->addWidget(m_ageOverrideBar);
+
     m_applyBtn = new QPushButton(detailInner);
     m_applyBtn->setObjectName(QStringLiteral("PrimaryBtn"));
     m_applyBtn->setIcon(UiIcons::icon(UiIcons::Name::Play, Qt::white, 14));
@@ -1041,6 +1093,10 @@ void MainWindow::retranslateUi() {
     m_rateEveryoneCheck->setText(L("age.everyone"));
     m_rateQuestionableCheck->setText(L("age.questionable"));
     m_rateMatureCheck->setText(L("age.mature"));
+    if (m_ageOverrideLbl) m_ageOverrideLbl->setText(L("prop.age_override"));
+    if (m_markEveryoneBtn) m_markEveryoneBtn->setText(L("age.everyone"));
+    if (m_markMatureBtn) m_markMatureBtn->setText(QStringLiteral("18+"));
+    if (m_resetAgeBtn) m_resetAgeBtn->setToolTip(L("ctx.age_reset"));
 
     m_typeSectionLbl->setText(LU("sec.type"));
     m_typeSceneCheck->setText(L("type.scene"));
@@ -1232,6 +1288,9 @@ void MainWindow::populateScreens() {
 
 void MainWindow::loadFilterUiFromConfig() {
     m_loadingFilters = true;
+    const QSignalBlocker b1(m_rateEveryoneCheck), b2(m_rateQuestionableCheck), b3(m_rateMatureCheck),
+        b4(m_typeSceneCheck), b5(m_typeVideoCheck), b6(m_typeWebCheck), b7(m_typeAppCheck),
+        b8(m_srcWorkshopCheck), b9(m_srcDefaultCheck), b10(m_srcLocalCheck), b11(m_sortCombo);
     const auto &f = m_manager->config().filters;
     m_rateEveryoneCheck->setChecked(f.showEveryone);
     m_rateQuestionableCheck->setChecked(f.showQuestionable);
@@ -1270,16 +1329,107 @@ void MainWindow::saveFilterUiToConfig() {
 }
 
 void MainWindow::onFilterChanged() {
+    if (m_loadingFilters) return;
     m_currentPage = 0;
     saveFilterUiToConfig();
+    if (m_playlistBar) m_playlistBar->setLibraryItems(m_allItems);
     rebuildGrid();
+}
+
+void MainWindow::applyAgeRatingOverride(WallpaperItem &item) const {
+    if (!m_manager || !item.isValid()) return;
+    const QString key = itemKey(item);
+    const auto &overrides = m_manager->config().ageRatingOverrides;
+    auto it = overrides.constFind(key);
+    if (it != overrides.constEnd() && it.value() != AgeRating::Unknown) {
+        item.ageRating = it.value();
+        item.ageRatingOverridden = true;
+    } else {
+        item.ageRating = item.detectedAgeRating;
+        item.ageRatingOverridden = false;
+    }
+}
+
+void MainWindow::applyAgeRatingOverrides(QVector<WallpaperItem> &items) const {
+    for (WallpaperItem &it : items) {
+        applyAgeRatingOverride(it);
+    }
+}
+
+bool MainWindow::isItemAllowedByAgeFilter(const WallpaperItem &item) const {
+    switch (item.ageRating) {
+    case AgeRating::Everyone:     return m_rateEveryoneCheck && m_rateEveryoneCheck->isChecked();
+    case AgeRating::Questionable: return m_rateQuestionableCheck && m_rateQuestionableCheck->isChecked();
+    case AgeRating::Mature:       return m_rateMatureCheck && m_rateMatureCheck->isChecked();
+    case AgeRating::Unknown:      return m_rateMatureCheck && m_rateMatureCheck->isChecked();
+    }
+    return false;
+}
+
+void MainWindow::onSetAgeRatingOverride(const WallpaperItem &item, int ratingOverride) {
+    if (!m_manager || !item.isValid()) return;
+    const QString key = itemKey(item);
+    auto &overrides = m_manager->config().ageRatingOverrides;
+
+    if (ratingOverride < 0) {
+        overrides.remove(key);
+    } else {
+        const AgeRating chosen = static_cast<AgeRating>(ratingOverride);
+        if (chosen == AgeRating::Unknown) {
+            overrides.remove(key);
+        } else {
+            overrides.insert(key, chosen);
+        }
+    }
+    m_manager->saveConfig();
+
+    WallpaperItem updated = item;
+    for (WallpaperItem &it : m_allItems) {
+        if (itemKey(it) == key) {
+            applyAgeRatingOverride(it);
+            updated = it;
+            break;
+        }
+    }
+    applyAgeRatingOverride(updated);
+
+    if (m_selectedItem.isValid() && itemKey(m_selectedItem) == key) {
+        m_selectedItem = updated;
+    }
+
+    if (m_playlistBar) {
+        m_playlistBar->setLibraryItems(m_allItems);
+    }
+    rebuildGrid();
+
+    if (m_selectedItem.isValid() && itemKey(m_selectedItem) == key && isItemAllowedByAgeFilter(m_selectedItem)) {
+        updateInspector(m_selectedItem);
+    }
+
+    auto ratingLabel = [](AgeRating r) -> QString {
+        switch (r) {
+        case AgeRating::Everyone:     return L("age.everyone");
+        case AgeRating::Questionable: return L("age.questionable");
+        case AgeRating::Mature:       return L("age.mature");
+        case AgeRating::Unknown:      return L("age.unknown");
+        }
+        return L("age.unknown");
+    };
+    if (ratingOverride < 0) {
+        statusBar()->showMessage(L("msg.age_override_reset").arg(updated.title, ratingLabel(updated.ageRating)), 5000);
+    } else {
+        statusBar()->showMessage(L("msg.age_override_set").arg(updated.title, ratingLabel(updated.ageRating)), 5000);
+    }
 }
 
 void MainWindow::onResetFilters() {
     m_loadingFilters = true;
     m_currentPage = 0;
-    m_searchEdit->clear();
-    m_sortCombo->setCurrentIndex(0);
+    {
+        const QSignalBlocker bs(m_searchEdit), bc(m_sortCombo);
+        m_searchEdit->clear();
+        m_sortCombo->setCurrentIndex(0);
+    }
     m_sortAscending = true;
     m_sortDirBtn->setIcon(UiIcons::icon(UiIcons::Name::SortAsc, QColor(0xc8, 0xd0, 0xdc), 14));
     m_rateEveryoneCheck->setChecked(true);
@@ -1293,9 +1443,13 @@ void MainWindow::onResetFilters() {
     m_srcDefaultCheck->setChecked(true);
     m_srcLocalCheck->setChecked(true);
     m_selectedTags.clear();
-    for (QCheckBox *cb : m_tagChecks) cb->setChecked(false);
+    for (QCheckBox *cb : m_tagChecks) {
+        const QSignalBlocker bcb(cb);
+        cb->setChecked(false);
+    }
     m_loadingFilters = false;
     saveFilterUiToConfig();
+    if (m_playlistBar) m_playlistBar->setLibraryItems(m_allItems);
     rebuildGrid();
 }
 
@@ -1362,6 +1516,7 @@ void MainWindow::updateTabCounts() {
 void MainWindow::refreshLibrary() {
     WorkshopScanner scanner;
     m_allItems = scanner.scanAll(m_manager->config().customDirs);
+    applyAgeRatingOverrides(m_allItems);
     rebuildTagFilters();
     updateTabCounts();
     if (m_playlistBar) m_playlistBar->setLibraryItems(m_allItems);
@@ -1375,6 +1530,8 @@ void MainWindow::refreshLibrary() {
 void MainWindow::rebuildGrid() {
     for (WallpaperCard *c : m_cards) {
         m_gridLayout->removeWidget(c);
+        c->hide();
+        c->setParent(nullptr);
         c->deleteLater();
     }
     m_cards.clear();
@@ -1387,9 +1544,7 @@ void MainWindow::rebuildGrid() {
     for (const WallpaperItem &item : m_allItems) {
         if (favOnly && !m_manager->config().favorites.contains(itemKey(item))) continue;
 
-        if (item.ageRating == AgeRating::Everyone && !m_rateEveryoneCheck->isChecked()) continue;
-        if (item.ageRating == AgeRating::Questionable && !m_rateQuestionableCheck->isChecked()) continue;
-        if (item.ageRating == AgeRating::Mature && !m_rateMatureCheck->isChecked()) continue;
+        if (!isItemAllowedByAgeFilter(item)) continue;
 
         if (item.type == WallpaperType::Scene && !m_typeSceneCheck->isChecked()) continue;
         if (item.type == WallpaperType::Video && !m_typeVideoCheck->isChecked()) continue;
@@ -1460,6 +1615,9 @@ void MainWindow::rebuildGrid() {
     });
 
     if (filtered.isEmpty()) {
+        if (m_selectedItem.isValid() && !isItemAllowedByAgeFilter(m_selectedItem)) {
+            clearInspector();
+        }
         m_paginationBar->hide();
         QString emptyMsg;
         if (m_allItems.isEmpty()) {
@@ -1548,8 +1706,14 @@ void MainWindow::rebuildGrid() {
             m_manager->saveConfig();
             rebuildGrid();
         });
+        connect(card, &WallpaperCard::ageRatingOverrideRequested, this, &MainWindow::onSetAgeRatingOverride);
         m_gridLayout->addWidget(card, localIdx / cols, localIdx % cols);
         m_cards.append(card);
+    }
+
+    // Never keep a hidden 18+/unrated item visible in the right inspector when 18+ is turned off
+    if (m_selectedItem.isValid() && !isItemAllowedByAgeFilter(m_selectedItem)) {
+        m_selectedItem = WallpaperItem{};
     }
 
     // Auto-select first item so detail panel is populated immediately
@@ -1897,7 +2061,28 @@ void MainWindow::syncInspectorToActiveWallpaper() {
             break;
         }
     }
+    applyAgeRatingOverride(active);
+    if (!isItemAllowedByAgeFilter(active)) {
+        return;
+    }
     onCardClicked(active);
+}
+
+void MainWindow::clearInspector() {
+    m_selectedItem = WallpaperItem{};
+    m_previewLabel->setPixmap(QPixmap());
+    m_previewLabel->setText(QString());
+    m_titleLabel->setText(QStringLiteral("Wayloom"));
+    m_metaLabel->clear();
+    m_tagsBadgeLabel->hide();
+    if (m_ageOverrideBar) m_ageOverrideBar->hide();
+    m_applyBtn->setEnabled(false);
+    m_favBtn->setEnabled(false);
+    m_openDirBtn->setEnabled(false);
+    m_customPropsSectionLbl->hide();
+    m_customPropsWidget->hide();
+    m_resetPropsBtn->hide();
+    m_copyJsonBtn->hide();
 }
 
 void MainWindow::onCardClicked(const WallpaperItem &item) {
@@ -1935,6 +2120,10 @@ void MainWindow::updateInspector(const WallpaperItem &item) {
     case AgeRating::Everyone: ratingStr = L("age.everyone"); break;
     case AgeRating::Questionable: ratingStr = L("age.questionable"); break;
     case AgeRating::Mature: ratingStr = L("age.mature"); break;
+    case AgeRating::Unknown: ratingStr = L("age.unknown"); break;
+    }
+    if (item.ageRatingOverridden) {
+        ratingStr += QStringLiteral(" (%1)").arg(L("age.manual_tag"));
     }
 
     m_metaLabel->setText(QStringLiteral("%1  •  %2  •  %3\n%4 %5  •  ID: %6")
@@ -1944,6 +2133,17 @@ void MainWindow::updateInspector(const WallpaperItem &item) {
                                   L("prop.backend"),
                                   routeHint,
                                   item.id));
+
+    if (m_ageOverrideBar) {
+        const bool showBar = (item.detectedAgeRating == AgeRating::Unknown || item.ageRatingOverridden);
+        m_ageOverrideBar->setVisible(showBar);
+        if (showBar) {
+            const QSignalBlocker bE(m_markEveryoneBtn), bM(m_markMatureBtn);
+            m_markEveryoneBtn->setChecked(item.ageRating == AgeRating::Everyone);
+            m_markMatureBtn->setChecked(item.ageRating == AgeRating::Mature);
+            m_resetAgeBtn->setVisible(item.ageRatingOverridden);
+        }
+    }
 
     if (!item.tags.isEmpty()) {
         QStringList locTags;

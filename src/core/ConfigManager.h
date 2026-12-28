@@ -61,6 +61,7 @@ struct AppConfig {
     QMap<QString, MonitorProfile> monitorProfiles; // Saved multi-monitor layouts
     QStringList customDirs;
     QSet<QString> favorites;
+    QMap<QString, AgeRating> ageRatingOverrides;    // itemKey -> user age rating override
     QMap<QString, QJsonObject> wallpaperProperties; // itemKey -> user property overrides
     QString language = QStringLiteral("auto");
     QString qualityPreset = QStringLiteral("auto"); // auto, low, medium, high, ultra

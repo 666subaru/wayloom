@@ -20,7 +20,8 @@ enum class WallpaperType {
 enum class AgeRating {
     Everyone,     // G - Everyone
     Questionable, // PG-13 - Questionable
-    Mature        // R18 - Mature
+    Mature,       // R18 - Mature
+    Unknown       // Missing / unspecified contentrating in project.json
 };
 
 enum class BackendMode {
@@ -54,7 +55,9 @@ struct WallpaperItem {
     QString title;
     QString description;
     WallpaperType type = WallpaperType::Unknown;
-    AgeRating ageRating = AgeRating::Everyone;
+    AgeRating detectedAgeRating = AgeRating::Unknown; // Raw rating from project.json (never mutated)
+    AgeRating ageRating = AgeRating::Unknown;         // Effective rating (user override or detected)
+    bool ageRatingOverridden = false;                 // True when user explicitly set an override
     WallpaperSource source = WallpaperSource::SteamWorkshop;
     QString dirPath;
     QString projectJsonPath;
@@ -101,16 +104,38 @@ inline WallpaperType wallpaperTypeFromString(const QString &str) {
     return WallpaperType::Unknown;
 }
 
+inline QString ageRatingToString(AgeRating r) {
+    switch (r) {
+    case AgeRating::Everyone: return QStringLiteral("everyone");
+    case AgeRating::Questionable: return QStringLiteral("questionable");
+    case AgeRating::Mature: return QStringLiteral("mature");
+    case AgeRating::Unknown: return QStringLiteral("unknown");
+    }
+    return QStringLiteral("unknown");
+}
+
+inline AgeRating ageRatingFromString(const QString &str) {
+    const QString lower = str.trimmed().toLower();
+    if (lower == QLatin1String("everyone") || lower == QLatin1String("g")) return AgeRating::Everyone;
+    if (lower == QLatin1String("questionable") || lower == QLatin1String("pg-13")) return AgeRating::Questionable;
+    if (lower == QLatin1String("mature") || lower == QLatin1String("18+") || lower == QLatin1String("r18")) return AgeRating::Mature;
+    return AgeRating::Unknown;
+}
+
 inline QString ageRatingToTr(AgeRating r) {
     switch (r) {
     case AgeRating::Everyone: return QStringLiteral("Herkes (G)");
     case AgeRating::Questionable: return QStringLiteral("Ebeveyn Rehberliği (PG-13)");
     case AgeRating::Mature: return QStringLiteral("Yetişkin (18+)");
+    case AgeRating::Unknown: return QStringLiteral("Belirsiz");
     }
-    return QStringLiteral("Herkes (G)");
+    return QStringLiteral("Belirsiz");
 }
 
-inline AgeRating inferAgeRating(const QString &rawRating, const QString &title, const QStringList &tags) {
+inline AgeRating inferAgeRating(const QString &rawRating,
+                                const QString &title,
+                                const QStringList &tags,
+                                WallpaperSource source = WallpaperSource::SteamWorkshop) {
     const QString r = rawRating.trimmed().toLower();
     if (r == QLatin1String("mature") || r.contains(QStringLiteral("18")) || r.contains(QStringLiteral("adult"))) {
         return AgeRating::Mature;
@@ -119,6 +144,12 @@ inline AgeRating inferAgeRating(const QString &rawRating, const QString &title, 
         return AgeRating::Questionable;
     }
     if (r == QLatin1String("everyone") || r == QLatin1String("g")) {
+        return AgeRating::Everyone;
+    }
+
+    // Official built-in Wallpaper Engine presets (defaultprojects/) omit contentrating
+    // in project.json because they are bundled G-rated presets.
+    if (source == WallpaperSource::DefaultPreset) {
         return AgeRating::Everyone;
     }
 
@@ -134,7 +165,8 @@ inline AgeRating inferAgeRating(const QString &rawRating, const QString &title, 
             return AgeRating::Mature;
         }
     }
-    return AgeRating::Everyone;
+    // Fail-closed: unspecified ratings stay Unknown (hidden when 18+ filter is OFF)
+    return AgeRating::Unknown;
 }
 
 inline QString formatFileSize(qint64 bytes) {
