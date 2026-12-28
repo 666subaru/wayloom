@@ -205,7 +205,17 @@ AppConfig ConfigManager::load() {
         hb.label = ho.value(QStringLiteral("label")).toString();
         hb.screenName = ho.value(QStringLiteral("screenName")).toString();
         hb.keySequence = ho.value(QStringLiteral("keySequence")).toString().trimmed();
-        if (!hb.id.isEmpty() && !hb.kind.isEmpty() && !hb.keySequence.isEmpty()) {
+        bool validId = !hb.id.isEmpty() && hb.id.size() <= 64;
+        for (const QChar c : hb.id) {
+            if (!((c >= QLatin1Char('a') && c <= QLatin1Char('z')) ||
+                  (c >= QLatin1Char('A') && c <= QLatin1Char('Z')) ||
+                  (c >= QLatin1Char('0') && c <= QLatin1Char('9')) ||
+                  c == QLatin1Char('_') || c == QLatin1Char('-'))) {
+                validId = false;
+                break;
+            }
+        }
+        if (validId && !hb.kind.isEmpty() && !hb.keySequence.isEmpty()) {
             cfg.hotkeys.append(hb);
         }
     }
@@ -350,6 +360,7 @@ bool ConfigManager::save(const AppConfig &config) {
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
         return false;
     }
+    file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
     file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
     return true;
 }

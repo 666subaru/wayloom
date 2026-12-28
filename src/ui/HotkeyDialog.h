@@ -3,6 +3,7 @@
 #include "core/ConfigManager.h"
 #include "core/WallpaperManager.h"
 
+#include <QCheckBox>
 #include <QComboBox>
 #include <QDialog>
 #include <QKeySequenceEdit>
@@ -42,8 +43,10 @@ private:
     QKeySequenceEdit *m_keyEdit = nullptr;
     QComboBox *m_screenCombo = nullptr;
     QLabel *m_warnLabel = nullptr;
+    QCheckBox *m_confirmCommonCheck = nullptr;
     QPushButton *m_saveBtn = nullptr;
     QPushButton *m_clearBtn = nullptr;
+    bool m_requiresCommonConfirm = false;
     bool m_cleared = false;
 };
 

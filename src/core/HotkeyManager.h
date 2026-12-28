@@ -33,7 +33,9 @@ public:
     static QString activePlaylistToggleId();
     static QString activePlaylistNextId();
     static QString qtSequenceToXdgTrigger(const QKeySequence &seq);
+    static bool isValidActionId(const QString &id);
     static bool isSafeGlobalShortcut(const QKeySequence &seq, QString *reasonOut = nullptr);
+    static QString commonShortcutWarning(const QKeySequence &seq);
 
     Backend backend() const { return m_backend; }
     bool hasGlobalBackend() const { return m_backend != Backend::InAppOnly; }

@@ -33,8 +33,10 @@ QString dialogQss() {
         QPushButton:disabled { color:#666d7a; background:#1c1f26; border-color:#262a33; }
         QPushButton#PrimaryBtn { background:#3b82f6; border-color:#3b82f6; color:#ffffff; }
         QPushButton#PrimaryBtn:hover { background:#4f8ff7; border-color:#4f8ff7; }
+        QPushButton#PrimaryBtn:disabled { background:#1e2636; border-color:#2a3447; color:#647084; }
         QPushButton#DangerBtn { background:#2c1c20; border-color:#5c2832; color:#fca5a5; }
         QPushButton#DangerBtn:hover { background:#3c2228; border-color:#8a3444; color:#fecaca; }
+        QPushButton#DangerBtn:disabled { background:#1c1f26; border-color:#262a33; color:#666d7a; }
         QFrame#RowCard {
             background:#14161b; border:1px solid #262b35; border-radius:7px;
         }
@@ -46,6 +48,9 @@ QString dialogQss() {
             background:#181b21; border:1px solid #282d37; border-radius:5px;
             color:#767f8e; font-weight:600; padding:3px 9px; font-size:11px;
         }
+        QCheckBox { spacing:8px; color:#fcd34d; font-size:11px; font-weight:600; }
+        QCheckBox::indicator { width:15px; height:15px; border:1px solid #8a5a19; border-radius:4px; background:#121316; }
+        QCheckBox::indicator:checked { background:#d97706; border-color:#f59e0b; image: url(:/icons/check.png); }
         QScrollArea { border:none; background:transparent; }
     )qss");
 }
@@ -62,7 +67,7 @@ HotkeyCaptureDialog::HotkeyCaptureDialog(WallpaperManager *manager,
     , m_binding(initialBinding) {
     setWindowTitle(L("hk.assign_title"));
     setWindowIcon(QIcon(QStringLiteral(":/icons/wayloom.png")));
-    setMinimumWidth(440);
+    setMinimumWidth(480);
     setStyleSheet(dialogQss());
 
     if (m_manager && m_manager->hotkeyManager()) {
@@ -105,11 +110,21 @@ HotkeyCaptureDialog::HotkeyCaptureDialog(WallpaperManager *manager,
 
     m_warnLabel = new QLabel(this);
     m_warnLabel->setWordWrap(true);
+    m_warnLabel->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Minimum);
     m_warnLabel->setStyleSheet(QStringLiteral(
         "background:#2b2113; border:1px solid #78521c; border-radius:6px; "
-        "padding:7px 10px; color:#fcd34d; font-size:11px;"));
+        "padding:8px 10px; color:#fcd34d; font-size:11px;"));
     m_warnLabel->hide();
     root->addWidget(m_warnLabel);
+
+    m_confirmCommonCheck = new QCheckBox(L("hk.confirm_common_risk"), this);
+    m_confirmCommonCheck->hide();
+    connect(m_confirmCommonCheck, &QCheckBox::toggled, this, [this](bool checked) {
+        if (m_requiresCommonConfirm && m_saveBtn) {
+            m_saveBtn->setEnabled(checked);
+        }
+    });
+    root->addWidget(m_confirmCommonCheck);
 
     if (showScreenSelector) {
         auto *scrRow = new QHBoxLayout();
@@ -184,8 +199,16 @@ void HotkeyCaptureDialog::onKeyChanged(const QKeySequence &seq) {
     const QString seqStr = seq.toString(QKeySequence::PortableText);
     m_saveBtn->setEnabled(false);
     m_warnLabel->hide();
+    m_requiresCommonConfirm = false;
+    if (m_confirmCommonCheck) {
+        const QSignalBlocker blk(m_confirmCommonCheck);
+        m_confirmCommonCheck->setChecked(false);
+        m_confirmCommonCheck->hide();
+    }
 
     if (seqStr.isEmpty() || !m_manager) {
+        layout()->activate();
+        adjustSize();
         return;
     }
 
@@ -193,18 +216,21 @@ void HotkeyCaptureDialog::onKeyChanged(const QKeySequence &seq) {
     if (!HotkeyManager::isSafeGlobalShortcut(seq, &unsafeReason)) {
         m_warnLabel->setStyleSheet(QStringLiteral(
             "background:#35181c; border:1px solid #8f303c; border-radius:6px; "
-            "padding:7px 10px; color:#fca5a5; font-size:11px;"));
+            "padding:8px 10px; color:#fca5a5; font-size:11px;"));
         m_warnLabel->setText(unsafeReason);
         m_warnLabel->show();
+        layout()->activate();
+        adjustSize();
         return;
     }
 
-    m_saveBtn->setEnabled(true);
-    m_warnLabel->setStyleSheet(QStringLiteral(
-        "background:#2b2113; border:1px solid #78521c; border-radius:6px; "
-        "padding:7px 10px; color:#fcd34d; font-size:11px;"));
-
     QStringList warnings;
+    const QString commonWarn = HotkeyManager::commonShortcutWarning(seq);
+    if (!commonWarn.isEmpty()) {
+        m_requiresCommonConfirm = true;
+        warnings.append(commonWarn);
+    }
+
     const QString owner = m_manager->hotkeyConflictOwner(seqStr, m_binding.id);
     if (!owner.isEmpty()) {
         warnings.append(L("hk.warn_internal_conflict").arg(owner));
@@ -217,10 +243,27 @@ void HotkeyCaptureDialog::onKeyChanged(const QKeySequence &seq) {
         warnings.append(L("hk.warn_system_conflict"));
     }
 
+    if (m_requiresCommonConfirm) {
+        m_warnLabel->setStyleSheet(QStringLiteral(
+            "background:#351f14; border:1px solid #b45309; border-radius:6px; "
+            "padding:8px 10px; color:#fde68a; font-size:11px;"));
+        if (m_confirmCommonCheck) {
+            m_confirmCommonCheck->show();
+        }
+        m_saveBtn->setEnabled(false);
+    } else {
+        m_warnLabel->setStyleSheet(QStringLiteral(
+            "background:#2b2113; border:1px solid #78521c; border-radius:6px; "
+            "padding:7px 10px; color:#fcd34d; font-size:11px;"));
+        m_saveBtn->setEnabled(true);
+    }
+
     if (!warnings.isEmpty()) {
         m_warnLabel->setText(warnings.join(QLatin1Char('\n')));
         m_warnLabel->show();
     }
+    layout()->activate();
+    adjustSize();
 }
 
 HotkeyBinding HotkeyCaptureDialog::resultBinding() const {

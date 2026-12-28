@@ -24,11 +24,13 @@
 #include <QMutex>
 #include <QPixmap>
 #include <QScreen>
+#include <QStandardPaths>
 #include <QSurfaceFormat>
 #include <QTabWidget>
 #include <QTextStream>
 #include <QTimer>
 #include <clocale>
+#include <unistd.h>
 
 namespace {
 QMutex g_logMutex;
@@ -353,7 +355,11 @@ int main(int argc, char *argv[]) {
 
     const bool isIpcCommand = parser.isSet(hotkeyOpt) || parser.isSet(playlistOpt);
     const bool isNormalGuiLaunch = !parser.isSet(selfTestOpt) && !parser.isSet(setOpt) && !isIpcCommand;
-    const QString ipcName = QStringLiteral("wayloom_single_instance_v1");
+    // Place IPC socket inside user-private XDG_RUNTIME_DIR (0700) instead of world-writable /tmp
+    const QString runtimeDir = QStandardPaths::writableLocation(QStandardPaths::RuntimeLocation);
+    const QString ipcName = !runtimeDir.isEmpty()
+                                ? (runtimeDir + QStringLiteral("/wayloom_single_instance_v1"))
+                                : QStringLiteral("wayloom_%1_single_instance_v1").arg(static_cast<qulonglong>(geteuid()));
     QLocalServer ipcServer;
 
     if (isIpcCommand) {
@@ -462,9 +468,15 @@ int main(int argc, char *argv[]) {
         QObject::connect(&ipcServer, &QLocalServer::newConnection, &mainWindow, [&]() {
             while (QLocalSocket *client = ipcServer.nextPendingConnection()) {
                 QObject::connect(client, &QLocalSocket::readyRead, client, [client, &mainWindow, &manager]() {
-                    const QString payload = QString::fromUtf8(client->readAll()).trimmed();
+                    // Bound IPC payload size (1 KiB) and take only the first line
+                    const QString payload = QString::fromUtf8(client->read(1024))
+                                                .section(QLatin1Char('\n'), 0, 0)
+                                                .trimmed();
                     if (payload.startsWith(QLatin1String("HOTKEY:"))) {
-                        manager.triggerHotkeyById(payload.mid(7).trimmed());
+                        const QString id = payload.mid(7).trimmed();
+                        if (wayloom::HotkeyManager::isValidActionId(id)) {
+                            manager.triggerHotkeyById(id);
+                        }
                     } else if (payload.startsWith(QLatin1String("PLAYLIST:"))) {
                         manager.startNamedPlaylist(payload.mid(9).trimmed());
                     } else {

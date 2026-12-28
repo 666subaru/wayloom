@@ -1209,8 +1209,10 @@ QString WallpaperManager::hotkeyConflictOwner(const QString &keySequence, const 
 
 bool WallpaperManager::setHotkeyBinding(const HotkeyBinding &binding) {
     const QKeySequence norm = QKeySequence::fromString(binding.keySequence, QKeySequence::PortableText);
-    if (binding.id.isEmpty() || binding.kind.isEmpty() || norm.isEmpty()) {
-        removeHotkeyById(binding.id);
+    if (!HotkeyManager::isValidActionId(binding.id) || binding.kind.isEmpty() || norm.isEmpty()) {
+        if (HotkeyManager::isValidActionId(binding.id)) {
+            removeHotkeyById(binding.id);
+        }
         return false;
     }
     if (!HotkeyManager::isSafeGlobalShortcut(norm)) {

@@ -41,6 +41,17 @@ struct PortalShortcutArg {
     QVariantMap options;
 };
 
+struct KgaShortcutInfoArg {
+    QString uniqueName;
+    QString friendlyName;
+    QString componentUnique;
+    QString componentFriendly;
+    QString contextUnique;
+    QString contextFriendly;
+    QList<int> keys;
+    QList<int> defaultKeys;
+};
+
 inline QDBusArgument &operator<<(QDBusArgument &arg, const KgaKeySequenceArg &val) {
     arg.beginStructure();
     arg << val.keys;
@@ -69,12 +80,30 @@ inline const QDBusArgument &operator>>(const QDBusArgument &arg, PortalShortcutA
     return arg;
 }
 
+inline QDBusArgument &operator<<(QDBusArgument &arg, const KgaShortcutInfoArg &val) {
+    arg.beginStructure();
+    arg << val.uniqueName << val.friendlyName << val.componentUnique << val.componentFriendly
+        << val.contextUnique << val.contextFriendly << val.keys << val.defaultKeys;
+    arg.endStructure();
+    return arg;
+}
+
+inline const QDBusArgument &operator>>(const QDBusArgument &arg, KgaShortcutInfoArg &val) {
+    arg.beginStructure();
+    arg >> val.uniqueName >> val.friendlyName >> val.componentUnique >> val.componentFriendly
+        >> val.contextUnique >> val.contextFriendly >> val.keys >> val.defaultKeys;
+    arg.endStructure();
+    return arg;
+}
+
 } // namespace wayloom
 
 Q_DECLARE_METATYPE(wayloom::KgaKeySequenceArg)
 Q_DECLARE_METATYPE(QList<wayloom::KgaKeySequenceArg>)
 Q_DECLARE_METATYPE(wayloom::PortalShortcutArg)
 Q_DECLARE_METATYPE(QList<wayloom::PortalShortcutArg>)
+Q_DECLARE_METATYPE(wayloom::KgaShortcutInfoArg)
+Q_DECLARE_METATYPE(QList<wayloom::KgaShortcutInfoArg>)
 
 namespace wayloom {
 
@@ -87,6 +116,8 @@ void registerDbusTypesOnce() {
         qDBusRegisterMetaType<QList<KgaKeySequenceArg>>();
         qDBusRegisterMetaType<PortalShortcutArg>();
         qDBusRegisterMetaType<QList<PortalShortcutArg>>();
+        qDBusRegisterMetaType<KgaShortcutInfoArg>();
+        qDBusRegisterMetaType<QList<KgaShortcutInfoArg>>();
         registered = true;
     }
 }
@@ -203,6 +234,21 @@ QString HotkeyManager::qtSequenceToXdgTrigger(const QKeySequence &seq) {
     return parts.join(QLatin1Char('+'));
 }
 
+bool HotkeyManager::isValidActionId(const QString &id) {
+    if (id.isEmpty() || id.size() > 64) {
+        return false;
+    }
+    for (const QChar c : id) {
+        if (!((c >= QLatin1Char('a') && c <= QLatin1Char('z')) ||
+              (c >= QLatin1Char('A') && c <= QLatin1Char('Z')) ||
+              (c >= QLatin1Char('0') && c <= QLatin1Char('9')) ||
+              c == QLatin1Char('_') || c == QLatin1Char('-'))) {
+            return false;
+        }
+    }
+    return true;
+}
+
 bool HotkeyManager::isSafeGlobalShortcut(const QKeySequence &seq, QString *reasonOut) {
     if (seq.isEmpty()) {
         if (reasonOut) *reasonOut = L("hk.err_unsafe_key");
@@ -211,7 +257,7 @@ bool HotkeyManager::isSafeGlobalShortcut(const QKeySequence &seq, QString *reaso
 
     const QKeyCombination combo = seq[0];
     const Qt::Key key = combo.key();
-    const Qt::KeyboardModifiers mods = combo.keyboardModifiers();
+    const Qt::KeyboardModifiers mods = combo.keyboardModifiers() & ~Qt::KeypadModifier;
 
     // Reject unknown or bare modifier/lock keys
     if (key == Qt::Key_unknown ||
@@ -224,7 +270,18 @@ bool HotkeyManager::isSafeGlobalShortcut(const QKeySequence &seq, QString *reaso
         return false;
     }
 
-    // Any combo with Ctrl, Alt, or Meta is safe as a global shortcut
+    // Hard-block critical OS/window-manager session shortcuts so they can never be hijacked
+    const bool onlyAlt = (mods == Qt::AltModifier);
+    const bool altShift = (mods == (Qt::AltModifier | Qt::ShiftModifier));
+    const bool ctrlAlt = (mods == (Qt::ControlModifier | Qt::AltModifier));
+    if ((onlyAlt && (key == Qt::Key_Tab || key == Qt::Key_F4)) ||
+        (altShift && (key == Qt::Key_Tab || key == Qt::Key_Backtab)) ||
+        (ctrlAlt && (key == Qt::Key_Delete || key == Qt::Key_Backspace))) {
+        if (reasonOut) *reasonOut = L("hk.err_critical_os_key").arg(seq.toString(QKeySequence::PortableText));
+        return false;
+    }
+
+    // Any other combo with Ctrl, Alt, or Meta is allowed (common app shortcuts get an explicit confirmation warning)
     const bool hasPrimaryMod = mods.testFlag(Qt::ControlModifier) ||
                                mods.testFlag(Qt::AltModifier) ||
                                mods.testFlag(Qt::MetaModifier);
@@ -280,6 +337,117 @@ bool HotkeyManager::isSafeGlobalShortcut(const QKeySequence &seq, QString *reaso
         if (reasonOut) *reasonOut = L("hk.err_unsafe_key");
         return false;
     }
+}
+
+QString HotkeyManager::commonShortcutWarning(const QKeySequence &seq) {
+    if (seq.isEmpty()) {
+        return {};
+    }
+    const QKeyCombination combo = seq[0];
+    const Qt::Key key = combo.key();
+    const Qt::KeyboardModifiers mods = combo.keyboardModifiers() & ~Qt::KeypadModifier;
+    const QString seqStr = seq.toString(QKeySequence::PortableText);
+
+    QString actionKey;
+    if (mods == Qt::ControlModifier) {
+        switch (key) {
+        case Qt::Key_C: actionKey = QStringLiteral("hk.common_copy"); break;
+        case Qt::Key_V: actionKey = QStringLiteral("hk.common_paste"); break;
+        case Qt::Key_X: actionKey = QStringLiteral("hk.common_cut"); break;
+        case Qt::Key_Z: actionKey = QStringLiteral("hk.common_undo"); break;
+        case Qt::Key_Y: actionKey = QStringLiteral("hk.common_redo"); break;
+        case Qt::Key_A: actionKey = QStringLiteral("hk.common_select_all"); break;
+        case Qt::Key_S: actionKey = QStringLiteral("hk.common_save"); break;
+        case Qt::Key_O: actionKey = QStringLiteral("hk.common_open"); break;
+        case Qt::Key_N: actionKey = QStringLiteral("hk.common_new"); break;
+        case Qt::Key_P: actionKey = QStringLiteral("hk.common_print"); break;
+        case Qt::Key_F:
+        case Qt::Key_H:
+        case Qt::Key_K: actionKey = QStringLiteral("hk.common_find"); break;
+        case Qt::Key_W: actionKey = QStringLiteral("hk.common_close_tab"); break;
+        case Qt::Key_T: actionKey = QStringLiteral("hk.common_new_tab"); break;
+        case Qt::Key_R: actionKey = QStringLiteral("hk.common_reload"); break;
+        case Qt::Key_Q: actionKey = QStringLiteral("hk.common_quit"); break;
+        case Qt::Key_L: actionKey = QStringLiteral("hk.common_address"); break;
+        case Qt::Key_D:
+        case Qt::Key_B:
+        case Qt::Key_I:
+        case Qt::Key_U:
+        case Qt::Key_Tab:
+        case Qt::Key_PageUp:
+        case Qt::Key_PageDown:
+        case Qt::Key_Plus:
+        case Qt::Key_Equal:
+        case Qt::Key_Minus:
+        case Qt::Key_0:
+        case Qt::Key_Left:
+        case Qt::Key_Right:
+        case Qt::Key_Up:
+        case Qt::Key_Down:
+        case Qt::Key_Home:
+        case Qt::Key_End:
+        case Qt::Key_Backspace:
+        case Qt::Key_Delete:
+        case Qt::Key_Return:
+        case Qt::Key_Enter:
+        case Qt::Key_Space:
+            actionKey = QStringLiteral("hk.common_editing");
+            break;
+        default:
+            break;
+        }
+    } else if (mods == (Qt::ControlModifier | Qt::ShiftModifier)) {
+        switch (key) {
+        case Qt::Key_C: actionKey = QStringLiteral("hk.common_term_copy"); break;
+        case Qt::Key_V: actionKey = QStringLiteral("hk.common_term_paste"); break;
+        case Qt::Key_Z: actionKey = QStringLiteral("hk.common_redo"); break;
+        case Qt::Key_T:
+        case Qt::Key_N:
+        case Qt::Key_W:
+        case Qt::Key_R:
+        case Qt::Key_S:
+        case Qt::Key_I:
+        case Qt::Key_Tab:
+        case Qt::Key_Backtab:
+        case Qt::Key_Left:
+        case Qt::Key_Right:
+        case Qt::Key_Home:
+        case Qt::Key_End:
+            actionKey = QStringLiteral("hk.common_editing");
+            break;
+        default:
+            break;
+        }
+    } else if (mods == Qt::AltModifier) {
+        switch (key) {
+        case Qt::Key_Left:
+        case Qt::Key_Right:
+        case Qt::Key_F1:
+        case Qt::Key_F2:
+        case Qt::Key_Space:
+            actionKey = QStringLiteral("hk.common_nav");
+            break;
+        default:
+            break;
+        }
+    } else if (mods == Qt::NoModifier) {
+        switch (key) {
+        case Qt::Key_F5: actionKey = QStringLiteral("hk.common_reload"); break;
+        case Qt::Key_F1:
+        case Qt::Key_F2:
+        case Qt::Key_F11:
+        case Qt::Key_F12:
+            actionKey = QStringLiteral("hk.common_fn_app");
+            break;
+        default:
+            break;
+        }
+    }
+
+    if (actionKey.isEmpty()) {
+        return {};
+    }
+    return L("hk.warn_common_shortcut").arg(seqStr, L(actionKey.toUtf8().constData()));
 }
 
 QString HotkeyManager::backendDisplayName() const {
@@ -419,6 +587,7 @@ void HotkeyManager::syncInAppShortcuts() {
     }
 
     for (const HotkeyBinding &b : m_bindings) {
+        if (!isValidActionId(b.id)) continue;
         const QKeySequence seq = QKeySequence::fromString(b.keySequence, QKeySequence::PortableText);
         if (!isSafeGlobalShortcut(seq)) {
             continue;
@@ -510,25 +679,46 @@ void HotkeyManager::syncKGlobalAccel() {
         return;
     }
 
+    // Inspect any previously stored KWin friendly names so pre-existing unmasked labels get scrubbed
+    QHash<QString, QString> existingKgaFriendly;
+    ensureKgaComponentSignalConnected();
+    if (!m_kgaComponentPath.isEmpty()) {
+        QDBusMessage infosMsg = QDBusMessage::createMethodCall(
+            QString::fromLatin1(kKgaService),
+            m_kgaComponentPath,
+            QString::fromLatin1(kKgaCompInterface),
+            QStringLiteral("allShortcutInfos"));
+        QDBusReply<QList<KgaShortcutInfoArg>> infosReply = bus.call(infosMsg, QDBus::Block, 800);
+        if (infosReply.isValid()) {
+            for (const auto &info : infosReply.value()) {
+                existingKgaFriendly.insert(info.uniqueName, info.friendlyName);
+            }
+        }
+    }
+
     QSet<QString> activeIds;
     for (const HotkeyBinding &b : m_bindings) {
+        if (!isValidActionId(b.id)) continue;
         const QKeySequence seq = QKeySequence::fromString(b.keySequence, QKeySequence::PortableText);
         if (!isSafeGlobalShortcut(seq)) {
             continue;
         }
         activeIds.insert(b.id);
 
+        const QString friendly = friendlyActionLabel(b);
         const QStringList actionId = {
             QString::fromLatin1(kComponentUnique),
             b.id,
             QString::fromLatin1(kComponentFriendly),
-            friendlyActionLabel(b)
+            friendly
         };
 
-        // If the friendly label changed (for example, masking an 18+/unrated title or reclassifying),
+        // If the stored KWin friendly label differs (for example, masking an 18+/unrated title or reclassifying),
         // unregister first so KGlobalAccel immediately replaces the stored friendly name in kglobalshortcutsrc.
         const auto prevIt = m_kgaActionIds.constFind(b.id);
-        if (prevIt != m_kgaActionIds.constEnd() && prevIt.value() != actionId) {
+        const bool memChanged = (prevIt != m_kgaActionIds.constEnd() && prevIt.value() != actionId);
+        const bool kgaChanged = (existingKgaFriendly.contains(b.id) && existingKgaFriendly.value(b.id) != friendly);
+        if (memChanged || kgaChanged) {
             QDBusMessage unreg = QDBusMessage::createMethodCall(
                 QString::fromLatin1(kKgaService),
                 QString::fromLatin1(kKgaPath),
@@ -676,6 +866,7 @@ void HotkeyManager::syncPortalBindings() {
     }
     QList<PortalShortcutArg> specs;
     for (const HotkeyBinding &b : m_bindings) {
+        if (!isValidActionId(b.id)) continue;
         const QKeySequence seq = QKeySequence::fromString(b.keySequence, QKeySequence::PortableText);
         if (!isSafeGlobalShortcut(seq)) continue;
         QVariantMap props;
@@ -725,7 +916,7 @@ void HotkeyManager::onPortalActivated(const QDBusObjectPath &sessionHandle,
 }
 
 void HotkeyManager::dispatchBinding(const QString &bindingId) {
-    if (m_blocked || bindingId.isEmpty()) {
+    if (m_blocked || !isValidActionId(bindingId)) {
         return;
     }
     const qint64 now = QDateTime::currentMSecsSinceEpoch();
