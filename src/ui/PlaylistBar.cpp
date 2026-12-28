@@ -93,7 +93,12 @@ protected:
             const bool curVisible = currentIndex().isValid() && viewport() &&
                                     viewport()->rect().intersects(visualRect(currentIndex()));
             if (!currentIndex().isValid() || (tabEnter && !curVisible)) {
-                QModelIndex firstVis = indexAt(QPoint(8, viewport() ? viewport()->height() / 2 : 18));
+                // A single sample point can land in the gap between two tiles, so step across one gap
+                QModelIndex firstVis;
+                const int midY = viewport() ? viewport()->height() / 2 : 18;
+                for (int x = 8; x <= 8 + 2 * spacing() && !firstVis.isValid(); ++x) {
+                    firstVis = indexAt(QPoint(x, midY));
+                }
                 if (firstVis.isValid() && viewport() && visualRect(firstVis).left() < spacing() &&
                     firstVis.row() + 1 < model()->rowCount()) {
                     const QModelIndex nextIdx = model()->index(firstVis.row() + 1, 0);
@@ -121,7 +126,7 @@ protected:
     }
 
     void keyPressEvent(QKeyEvent *event) override {
-        if (event->modifiers() == Qt::NoModifier &&
+        if ((event->modifiers() & ~Qt::KeypadModifier) == Qt::NoModifier &&
             (event->key() == Qt::Key_Space ||
              event->key() == Qt::Key_Return ||
              event->key() == Qt::Key_Enter)) {
