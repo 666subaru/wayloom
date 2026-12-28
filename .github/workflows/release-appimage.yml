@@ -7,9 +7,9 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version string (e.g. 0.5.2)'
+        description: 'Version string (e.g. 0.5.3)'
         required: false
-        default: '0.5.2'
+        default: '0.5.3'
 
 permissions:
   contents: write
@@ -78,7 +78,7 @@ jobs:
           if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
             VER="${GITHUB_REF_NAME#v}"
           else
-            VER="${{ github.event.inputs.version || '0.5.2' }}"
+            VER="${{ github.event.inputs.version || '0.5.3' }}"
           fi
           echo "RELEASE_VERSION=$VER" >> "$GITHUB_ENV"
           chmod +x scripts/build-appimage.sh
@@ -107,24 +107,33 @@ jobs:
             Wayloom-${{ env.RELEASE_VERSION }}-x86_64.AppImage
             SHA256SUMS.txt
 
-      - name: Publish GitHub Release (on tag push)
+      - name: Upload assets to existing release/draft or publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
-        with:
-          name: "Wayloom ${{ github.ref_name }}"
-          generate_release_notes: true
-          body: |
-            ## Wayloom ${{ github.ref_name }} — Hybrid Wayland Wallpaper Player
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          APPIMG="Wayloom-${RELEASE_VERSION}-x86_64.AppImage"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Existing release/draft found for $TAG — uploading assets without overwriting notes or draft state."
+            gh release upload "$TAG" "$APPIMG" SHA256SUMS.txt --clobber
+          else
+            echo "No existing release for $TAG — creating new release."
+            gh release create "$TAG" "$APPIMG" SHA256SUMS.txt \
+              --title "Wayloom ${TAG}" \
+              --generate-notes \
+              --notes "$(cat <<EOF
+          ## Wayloom ${TAG} — Hybrid Wayland Wallpaper Player
 
-            ### Quick Start (AppImage — Recommended)
-            ```bash
-            chmod +x Wayloom-${{ env.RELEASE_VERSION }}-x86_64.AppImage
-            ./Wayloom-${{ env.RELEASE_VERSION }}-x86_64.AppImage
-            ```
+          ### Quick Start (AppImage — Recommended)
+          \`\`\`bash
+          chmod +x ${APPIMG}
+          ./${APPIMG}
+          \`\`\`
 
-            > **Requirements for Steam Workshop Scene/Application wallpapers:**
-            > - Legitimate Steam installation of Wallpaper Engine
-            > - `gamescope`, `umu-launcher` (or Steam Proton), and PipeWire (`gstreamer1.0-pipewire` / `gst-plugin-pipewire`)
-          files: |
-            Wayloom-${{ env.RELEASE_VERSION }}-x86_64.AppImage
-            SHA256SUMS.txt
+          > **Requirements for Steam Workshop Scene/Application wallpapers:**
+          > - Legitimate Steam installation of Wallpaper Engine
+          > - \`gamescope\`, \`umu-launcher\` (or Steam Proton), and PipeWire (\`gstreamer1.0-pipewire\` / \`gst-plugin-pipewire\`)
+          EOF
+          )"
+          fi
