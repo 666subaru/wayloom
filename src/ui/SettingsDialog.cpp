@@ -617,10 +617,11 @@ void SettingsDialog::refreshHotkeysList() {
         const QString mon = hb.screenName.isEmpty() ? L("hk.monitor_active") : hb.screenName;
         const bool isBuiltinPlAction = (hb.kind == QLatin1String("playlist_toggle") ||
                                         hb.kind == QLatin1String("playlist_next"));
+        const QString dispKey = HotkeyManager::formatForDisplay(hb.keySequence);
         const QString rowText = isBuiltinPlAction
-                                    ? QStringLiteral("[%1]  %2  (%3)").arg(hb.keySequence, kindTxt, mon)
+                                    ? QStringLiteral("[%1]  %2  (%3)").arg(dispKey, kindTxt, mon)
                                     : QStringLiteral("[%1]  %2 — %3  (%4)")
-                                          .arg(hb.keySequence, kindTxt, title.isEmpty() ? kindTxt : title, mon);
+                                          .arg(dispKey, kindTxt, title.isEmpty() ? kindTxt : title, mon);
         auto *item = new QListWidgetItem(rowText, m_hotkeysList);
         item->setData(Qt::UserRole, hb.id);
     }

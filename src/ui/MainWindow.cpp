@@ -1182,6 +1182,7 @@ void MainWindow::retranslateUi() {
     if (m_playlistBar) m_playlistBar->retranslateUi();
     if (m_discoverBrowser) m_discoverBrowser->retranslateUi();
     if (m_workshopBrowser) m_workshopBrowser->retranslateUi();
+    refreshHotkeyBadges();
 }
 
 void MainWindow::setupWorkshopWatcher() {
@@ -1357,7 +1358,7 @@ void MainWindow::onFilterChanged() {
     if (m_loadingFilters) return;
     m_currentPage = 0;
     saveFilterUiToConfig();
-    if (m_playlistBar) m_playlistBar->setLibraryItems(m_allItems);
+    if (m_playlistBar) m_playlistBar->refreshThumbnails();
     rebuildGrid();
 }
 
@@ -1478,7 +1479,7 @@ void MainWindow::onResetFilters() {
     }
     m_loadingFilters = false;
     saveFilterUiToConfig();
-    if (m_playlistBar) m_playlistBar->setLibraryItems(m_allItems);
+    if (m_playlistBar) m_playlistBar->refreshThumbnails();
     rebuildGrid();
 }
 
@@ -1691,7 +1692,7 @@ void MainWindow::rebuildGrid() {
         auto *card = new WallpaperCard(filtered[i], isFav, tileSize, m_gridContainer);
         const HotkeyBinding hk = m_manager->hotkeyForWallpaper(itemKey(filtered[i]));
         if (!hk.keySequence.isEmpty()) {
-            card->setHotkeyText(hk.keySequence);
+            card->setHotkeyText(HotkeyManager::formatForDisplay(hk.keySequence));
         }
         if (m_selectedItem.isValid() && itemKey(filtered[i]) == itemKey(m_selectedItem)) {
             card->setSelected(true);
@@ -2225,7 +2226,7 @@ void MainWindow::updateInspector(const WallpaperItem &item) {
         m_hotkeyBtn->setEnabled(item.isValid());
         const HotkeyBinding hk = m_manager->hotkeyForWallpaper(itemKey(item));
         const bool hasHk = !hk.keySequence.isEmpty();
-        m_hotkeyBtn->setText(hasHk ? L("ctx.edit_hotkey").arg(hk.keySequence) : L("ctx.assign_hotkey"));
+        m_hotkeyBtn->setText(hasHk ? L("ctx.edit_hotkey").arg(HotkeyManager::formatForDisplay(hk.keySequence)) : L("ctx.assign_hotkey"));
         m_hotkeyBtn->setIcon(UiIcons::icon(
             UiIcons::Name::Keyboard,
             hasHk ? QColor(0x60, 0xa5, 0xfa) : QColor(0xc8, 0xd0, 0xdc), 14));
@@ -2360,7 +2361,8 @@ void MainWindow::onAssignWallpaperHotkey(const WallpaperItem &item) {
     if (HotkeyCaptureDialog::editAndApply(m_manager, b, true, this)) {
         const HotkeyBinding updated = m_manager->hotkeyForWallpaper(key);
         if (!updated.keySequence.isEmpty()) {
-            statusBar()->showMessage(L("hk.saved_status").arg(itemCopy.title, updated.keySequence), 5000);
+            statusBar()->showMessage(
+                L("hk.saved_status").arg(itemCopy.title, HotkeyManager::formatForDisplay(updated.keySequence)), 5000);
         } else {
             statusBar()->showMessage(L("hk.removed_status").arg(itemCopy.title), 4000);
         }
@@ -2383,12 +2385,12 @@ void MainWindow::refreshHotkeyBadges() {
     for (WallpaperCard *c : m_cards) {
         if (!c) continue;
         const HotkeyBinding hk = m_manager->hotkeyForWallpaper(itemKey(c->item()));
-        c->setHotkeyText(hk.keySequence);
+        c->setHotkeyText(HotkeyManager::formatForDisplay(hk.keySequence));
     }
     if (m_selectedItem.isValid() && m_hotkeyBtn) {
         const HotkeyBinding hk = m_manager->hotkeyForWallpaper(itemKey(m_selectedItem));
         const bool hasHk = !hk.keySequence.isEmpty();
-        m_hotkeyBtn->setText(hasHk ? L("ctx.edit_hotkey").arg(hk.keySequence) : L("ctx.assign_hotkey"));
+        m_hotkeyBtn->setText(hasHk ? L("ctx.edit_hotkey").arg(HotkeyManager::formatForDisplay(hk.keySequence)) : L("ctx.assign_hotkey"));
         m_hotkeyBtn->setIcon(UiIcons::icon(
             UiIcons::Name::Keyboard,
             hasHk ? QColor(0x60, 0xa5, 0xfa) : QColor(0xc8, 0xd0, 0xdc), 14));

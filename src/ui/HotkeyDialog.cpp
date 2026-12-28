@@ -8,6 +8,8 @@
 #include <QGuiApplication>
 #include <QHBoxLayout>
 #include <QInputDialog>
+#include <QKeyCombination>
+#include <QKeyEvent>
 #include <QMessageBox>
 #include <QScreen>
 #include <QScrollArea>
@@ -18,11 +20,11 @@ namespace {
 QString dialogQss() {
     return QStringLiteral(R"qss(
         QDialog, QWidget { background:#181a1f; color:#e5e9f0; font-size:12px; }
-        QKeySequenceEdit, QComboBox {
+        QLineEdit#HotkeyRecorder, QComboBox {
             background:#121316; border:1px solid #2e3440; border-radius:6px;
             padding:8px 10px; color:#f3f6fb; font-size:13px; font-weight:600;
         }
-        QKeySequenceEdit:focus, QComboBox:focus { border-color:#5b9bf8; }
+        QLineEdit#HotkeyRecorder:focus, QComboBox:focus { border-color:#5b9bf8; }
         QComboBox::drop-down { border:none; width:22px; }
         QPushButton {
             background:#242832; border:1px solid #303643; border-radius:5px;
@@ -55,6 +57,71 @@ QString dialogQss() {
     )qss");
 }
 } // namespace
+
+// ================= HotkeyRecorderEdit =================
+
+HotkeyRecorderEdit::HotkeyRecorderEdit(QWidget *parent)
+    : QLineEdit(parent) {
+    setObjectName(QStringLiteral("HotkeyRecorder"));
+    setReadOnly(true);
+    setPlaceholderText(L("hk.recorder_placeholder"));
+}
+
+void HotkeyRecorderEdit::setKeySequence(const QKeySequence &seq) {
+    if (m_sequence != seq) {
+        m_sequence = seq;
+        setText(HotkeyManager::formatForDisplay(m_sequence));
+        Q_EMIT keySequenceChanged(m_sequence);
+    } else {
+        setText(HotkeyManager::formatForDisplay(m_sequence));
+    }
+}
+
+void HotkeyRecorderEdit::keyPressEvent(QKeyEvent *event) {
+    const int k = event->key();
+    const Qt::KeyboardModifiers mods = event->modifiers() & (Qt::ControlModifier | Qt::AltModifier | Qt::ShiftModifier | Qt::MetaModifier);
+
+    // Show live modifier preview while modifier keys are held down
+    if (k == Qt::Key_Control || k == Qt::Key_Shift || k == Qt::Key_Alt ||
+        k == Qt::Key_Meta || k == Qt::Key_AltGr || k == Qt::Key_Super_L || k == Qt::Key_Super_R) {
+        Qt::KeyboardModifiers previewMods = mods;
+        if (k == Qt::Key_Control) previewMods |= Qt::ControlModifier;
+        else if (k == Qt::Key_Alt || k == Qt::Key_AltGr) previewMods |= Qt::AltModifier;
+        else if (k == Qt::Key_Shift) previewMods |= Qt::ShiftModifier;
+        else if (k == Qt::Key_Meta || k == Qt::Key_Super_L || k == Qt::Key_Super_R) previewMods |= Qt::MetaModifier;
+
+        QKeySequence dummy(QKeyCombination(previewMods, Qt::Key_F1));
+        QString preview = HotkeyManager::formatForDisplay(dummy);
+        if (preview.endsWith(QLatin1String("F1"))) {
+            preview.chop(2);
+            preview += QStringLiteral("...");
+            setText(preview);
+        }
+        event->accept();
+        return;
+    }
+
+    if (k == Qt::Key_unknown) {
+        event->ignore();
+        return;
+    }
+
+    Qt::Key cleanKey = static_cast<Qt::Key>(k);
+    if (cleanKey == Qt::Key_Backtab) {
+        cleanKey = Qt::Key_Tab;
+    }
+    setKeySequence(QKeySequence(QKeyCombination(mods, cleanKey)));
+    event->accept();
+}
+
+void HotkeyRecorderEdit::keyReleaseEvent(QKeyEvent *event) {
+    const int k = event->key();
+    if (k == Qt::Key_Control || k == Qt::Key_Shift || k == Qt::Key_Alt ||
+        k == Qt::Key_Meta || k == Qt::Key_AltGr || k == Qt::Key_Super_L || k == Qt::Key_Super_R) {
+        setText(HotkeyManager::formatForDisplay(m_sequence));
+    }
+    event->accept();
+}
 
 // ================= HotkeyCaptureDialog =================
 
@@ -100,12 +167,11 @@ HotkeyCaptureDialog::HotkeyCaptureDialog(WallpaperManager *manager,
     hint->setStyleSheet(QStringLiteral("color:#9aa2b0; font-size:11px;"));
     root->addWidget(hint);
 
-    m_keyEdit = new QKeySequenceEdit(this);
-    m_keyEdit->setMaximumSequenceLength(1);
+    m_keyEdit = new HotkeyRecorderEdit(this);
     if (!m_binding.keySequence.isEmpty()) {
         m_keyEdit->setKeySequence(QKeySequence::fromString(m_binding.keySequence, QKeySequence::PortableText));
     }
-    connect(m_keyEdit, &QKeySequenceEdit::keySequenceChanged, this, &HotkeyCaptureDialog::onKeyChanged);
+    connect(m_keyEdit, &HotkeyRecorderEdit::keySequenceChanged, this, &HotkeyCaptureDialog::onKeyChanged);
     root->addWidget(m_keyEdit);
 
     m_warnLabel = new QLabel(this);
@@ -402,7 +468,7 @@ QWidget *PlaylistHotkeysDialog::makeActionRow(const QString &title,
     lay->addLayout(info, 1);
 
     const bool hasKey = !currentBinding.keySequence.isEmpty();
-    auto *pill = new QLabel(hasKey ? currentBinding.keySequence : L("hk.unassigned"), card);
+    auto *pill = new QLabel(hasKey ? HotkeyManager::formatForDisplay(currentBinding.keySequence) : L("hk.unassigned"), card);
     pill->setObjectName(hasKey ? QStringLiteral("KeyPill") : QStringLiteral("EmptyPill"));
     lay->addWidget(pill);
 

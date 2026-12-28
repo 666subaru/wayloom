@@ -33,6 +33,8 @@ public:
     static QString activePlaylistToggleId();
     static QString activePlaylistNextId();
     static QString qtSequenceToXdgTrigger(const QKeySequence &seq);
+    static QString formatForDisplay(const QKeySequence &seq);
+    static QString formatForDisplay(const QString &portableSeq);
     static bool isValidActionId(const QString &id);
     static bool isSafeGlobalShortcut(const QKeySequence &seq, QString *reasonOut = nullptr);
     static QString commonShortcutWarning(const QKeySequence &seq);

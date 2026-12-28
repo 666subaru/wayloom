@@ -306,6 +306,7 @@ I18n::I18n() {
         {"hk.kind_pl_toggle", "Active Playlist — Start / Stop"},
         {"hk.kind_pl_next", "Active Playlist — Next Wallpaper"},
         {"hk.press_prompt", "Click the box below and press the key combination you want (e.g. Ctrl+Alt+1 or Meta+Shift+W)."},
+        {"hk.recorder_placeholder", "Press a key combination..."},
         {"hk.target_monitor", "Target Monitor:"},
         {"hk.monitor_active", "Active / Default Monitor"},
         {"hk.monitor_shared", "All Monitors (Clone / Stretch)"},
@@ -367,7 +368,8 @@ I18n::I18n() {
         {"pl.unsaved_load_title", "Unsaved Playlist"},
         {"pl.unsaved_load_msg", "Your current playlist has unsaved changes. Would you like to save it before loading another playlist?"},
         {"pl.save_first", "Save First"},
-        {"pl.overwrite", "Overwrite"}
+        {"pl.overwrite", "Overwrite"},
+        {"pl.active_named_hint", "Active saved playlist: %1 (your working list is preserved — click Stop to return)"}
     };
     setLanguage(QStringLiteral("auto"));
 }
@@ -650,6 +652,7 @@ void I18n::loadTable(const QString &code) {
             {"hk.kind_pl_toggle", "Aktif Oynatma Listesi — Başlat / Durdur"},
             {"hk.kind_pl_next", "Aktif Oynatma Listesi — Sonraki Duvar Kağıdı"},
             {"hk.press_prompt", "Aşağıdaki kutuya tıklayıp istediğiniz tuş kombinasyonuna basın (ör. Ctrl+Alt+1 veya Meta+Shift+W)."},
+            {"hk.recorder_placeholder", "Tuş kombinasyonuna basın..."},
             {"hk.target_monitor", "Hedef Ekran:"},
             {"hk.monitor_active", "Aktif / Varsayılan Ekran"},
             {"hk.monitor_shared", "Tüm Ekranlar (Kopyala / Uzat)"},
@@ -711,7 +714,8 @@ void I18n::loadTable(const QString &code) {
             {"pl.unsaved_load_title", "Kaydedilmemiş Oynatma Listesi"},
             {"pl.unsaved_load_msg", "Alttaki oynatma listeniz henüz kaydedilmedi. Başka bir listeyi yüklemeden önce kaydetmek ister misiniz?"},
             {"pl.save_first", "Önce Kaydet"},
-            {"pl.overwrite", "Üzerine Yaz"}
+            {"pl.overwrite", "Üzerine Yaz"},
+            {"pl.active_named_hint", "Aktif kayıtlı liste: %1 (kendi listeniz korundu — dönmek için Durdur'a basın)"}
         });
     } else if (code == QLatin1String("de")) {
         apply({

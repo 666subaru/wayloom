@@ -1312,7 +1312,7 @@ bool WallpaperManager::triggerHotkeyById(const QString &id) {
             const QString shownTitle = (!m_config.filters.showMature && isHotkeySensitive(binding))
                                            ? safeName
                                            : item.title;
-            Q_EMIT statusChanged(L("hk.triggered_wp").arg(shownTitle, binding.keySequence));
+            Q_EMIT statusChanged(L("hk.triggered_wp").arg(shownTitle, HotkeyManager::formatForDisplay(binding.keySequence)));
         }
         return ok;
     }
@@ -1323,8 +1323,8 @@ bool WallpaperManager::triggerHotkeyById(const QString &id) {
         const bool ok = startNamedPlaylist(binding.target, binding.screenName);
         if (ok) {
             Q_EMIT statusChanged(hadWorkingItems
-                                     ? L("hk.triggered_pl_preserved").arg(binding.target, binding.keySequence)
-                                     : L("hk.triggered_pl").arg(binding.target, binding.keySequence));
+                                     ? L("hk.triggered_pl_preserved").arg(binding.target, HotkeyManager::formatForDisplay(binding.keySequence))
+                                     : L("hk.triggered_pl").arg(binding.target, HotkeyManager::formatForDisplay(binding.keySequence)));
         }
         return ok;
     }

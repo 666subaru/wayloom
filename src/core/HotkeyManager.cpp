@@ -234,6 +234,140 @@ QString HotkeyManager::qtSequenceToXdgTrigger(const QKeySequence &seq) {
     return parts.join(QLatin1Char('+'));
 }
 
+QString HotkeyManager::formatForDisplay(const QKeySequence &seq) {
+    if (seq.isEmpty()) {
+        return {};
+    }
+    const QKeyCombination combo = seq[0];
+    const Qt::KeyboardModifiers mods = combo.keyboardModifiers() & ~Qt::KeypadModifier;
+    const Qt::Key key = combo.key();
+    const QString lang = I18n::instance().resolvedLanguageCode();
+    const bool isDe = (lang == QLatin1String("de"));
+    const bool isFr = (lang == QLatin1String("fr"));
+    const bool isTr = (lang == QLatin1String("tr"));
+    const bool isEs = (lang == QLatin1String("es"));
+
+    QStringList parts;
+    if (mods.testFlag(Qt::MetaModifier)) {
+        parts.append((isDe || isFr) ? QStringLiteral("Super") : QStringLiteral("Meta"));
+    }
+    if (mods.testFlag(Qt::ControlModifier)) {
+        parts.append(isDe ? QStringLiteral("Strg") : QStringLiteral("Ctrl"));
+    }
+    if (mods.testFlag(Qt::AltModifier)) {
+        parts.append(QStringLiteral("Alt"));
+    }
+    if (mods.testFlag(Qt::ShiftModifier)) {
+        if (isDe) parts.append(QStringLiteral("Umschalt"));
+        else if (isFr) parts.append(QStringLiteral("Maj"));
+        else parts.append(QStringLiteral("Shift"));
+    }
+
+    QString keyText;
+    switch (key) {
+    case Qt::Key_Space:
+        if (isTr) keyText = QStringLiteral("Boşluk");
+        else if (isDe) keyText = QStringLiteral("Leertaste");
+        else if (isFr) keyText = QStringLiteral("Espace");
+        else if (isEs) keyText = QStringLiteral("Espacio");
+        else keyText = QStringLiteral("Space");
+        break;
+    case Qt::Key_Return:
+    case Qt::Key_Enter:
+        keyText = QStringLiteral("Enter");
+        break;
+    case Qt::Key_Escape:
+        keyText = QStringLiteral("Esc");
+        break;
+    case Qt::Key_Tab:
+    case Qt::Key_Backtab:
+        keyText = QStringLiteral("Tab");
+        break;
+    case Qt::Key_Backspace:
+        keyText = QStringLiteral("Backspace");
+        break;
+    case Qt::Key_Delete:
+        keyText = isDe ? QStringLiteral("Entf") : QStringLiteral("Delete");
+        break;
+    case Qt::Key_Insert:
+        keyText = isDe ? QStringLiteral("Einfg") : QStringLiteral("Insert");
+        break;
+    case Qt::Key_Home:
+        keyText = isDe ? QStringLiteral("Pos1") : QStringLiteral("Home");
+        break;
+    case Qt::Key_End:
+        keyText = isDe ? QStringLiteral("Ende") : QStringLiteral("End");
+        break;
+    case Qt::Key_PageUp:
+        keyText = isDe ? QStringLiteral("Bild↑") : QStringLiteral("PgUp");
+        break;
+    case Qt::Key_PageDown:
+        keyText = isDe ? QStringLiteral("Bild↓") : QStringLiteral("PgDown");
+        break;
+    case Qt::Key_Left:
+        if (isTr) keyText = QStringLiteral("Sol");
+        else if (isDe) keyText = QStringLiteral("Links");
+        else keyText = QStringLiteral("Left");
+        break;
+    case Qt::Key_Right:
+        if (isTr) keyText = QStringLiteral("Sağ");
+        else if (isDe) keyText = QStringLiteral("Rechts");
+        else keyText = QStringLiteral("Right");
+        break;
+    case Qt::Key_Up:
+        if (isTr) keyText = QStringLiteral("Yukarı");
+        else if (isDe) keyText = QStringLiteral("Hoch");
+        else keyText = QStringLiteral("Up");
+        break;
+    case Qt::Key_Down:
+        if (isTr) keyText = QStringLiteral("Aşağı");
+        else if (isDe) keyText = QStringLiteral("Runter");
+        else keyText = QStringLiteral("Down");
+        break;
+    case Qt::Key_Print:
+        keyText = isDe ? QStringLiteral("Druck") : QStringLiteral("PrtSc");
+        break;
+    case Qt::Key_MediaNext:
+        keyText = isTr ? QStringLiteral("Sonraki Medya") : (isDe ? QStringLiteral("Nächster Titel") : QStringLiteral("Media Next"));
+        break;
+    case Qt::Key_MediaPrevious:
+        keyText = isTr ? QStringLiteral("Önceki Medya") : (isDe ? QStringLiteral("Vorheriger Titel") : QStringLiteral("Media Prev"));
+        break;
+    case Qt::Key_MediaPlay:
+    case Qt::Key_MediaTogglePlayPause:
+        keyText = isTr ? QStringLiteral("Oynat/Duraklat") : (isDe ? QStringLiteral("Wiedergabe/Pause") : QStringLiteral("Play/Pause"));
+        break;
+    case Qt::Key_MediaStop:
+        keyText = isTr ? QStringLiteral("Medya Durdur") : QStringLiteral("Media Stop");
+        break;
+    case Qt::Key_VolumeMute:
+        keyText = isTr ? QStringLiteral("Sesi Kapat") : (isDe ? QStringLiteral("Stumm") : QStringLiteral("Mute"));
+        break;
+    case Qt::Key_VolumeUp:
+        keyText = isTr ? QStringLiteral("Sesi Yükselt") : (isDe ? QStringLiteral("Lauter") : QStringLiteral("Volume Up"));
+        break;
+    case Qt::Key_VolumeDown:
+        keyText = isTr ? QStringLiteral("Sesi Kıs") : (isDe ? QStringLiteral("Leiser") : QStringLiteral("Volume Down"));
+        break;
+    default:
+        keyText = QKeySequence(key).toString(QKeySequence::PortableText);
+        break;
+    }
+
+    if (!keyText.isEmpty()) {
+        parts.append(keyText);
+    }
+    return parts.join(QLatin1Char('+'));
+}
+
+QString HotkeyManager::formatForDisplay(const QString &portableSeq) {
+    if (portableSeq.isEmpty()) {
+        return {};
+    }
+    const QKeySequence seq = QKeySequence::fromString(portableSeq, QKeySequence::PortableText);
+    return seq.isEmpty() ? portableSeq : formatForDisplay(seq);
+}
+
 bool HotkeyManager::isValidActionId(const QString &id) {
     if (id.isEmpty() || id.size() > 64) {
         return false;
@@ -277,7 +411,7 @@ bool HotkeyManager::isSafeGlobalShortcut(const QKeySequence &seq, QString *reaso
     if ((onlyAlt && (key == Qt::Key_Tab || key == Qt::Key_F4)) ||
         (altShift && (key == Qt::Key_Tab || key == Qt::Key_Backtab)) ||
         (ctrlAlt && (key == Qt::Key_Delete || key == Qt::Key_Backspace))) {
-        if (reasonOut) *reasonOut = L("hk.err_critical_os_key").arg(seq.toString(QKeySequence::PortableText));
+        if (reasonOut) *reasonOut = L("hk.err_critical_os_key").arg(formatForDisplay(seq));
         return false;
     }
 
@@ -346,7 +480,7 @@ QString HotkeyManager::commonShortcutWarning(const QKeySequence &seq) {
     const QKeyCombination combo = seq[0];
     const Qt::Key key = combo.key();
     const Qt::KeyboardModifiers mods = combo.keyboardModifiers() & ~Qt::KeypadModifier;
-    const QString seqStr = seq.toString(QKeySequence::PortableText);
+    const QString seqStr = formatForDisplay(seq);
 
     QString actionKey;
     if (mods == Qt::ControlModifier) {
