@@ -17,12 +17,15 @@ public:
     const WallpaperItem &item() const { return m_item; }
     void setSelected(bool selected);
     void setFavorite(bool favorite);
+    void setHotkeyText(const QString &hotkeyText);
 
 Q_SIGNALS:
     void clicked(const WallpaperItem &item);
     void doubleClicked(const WallpaperItem &item);
     void addToPlaylistRequested(const WallpaperItem &item);
     void toggleFavoriteRequested(const WallpaperItem &item);
+    void assignHotkeyRequested(const WallpaperItem &item);
+    void clearHotkeyRequested(const WallpaperItem &item);
     void openFolderRequested(const WallpaperItem &item);
     void openInWorkshopRequested(const WallpaperItem &item);
     void findRelatedRequested(const WallpaperItem &item);
@@ -45,6 +48,7 @@ private:
     bool m_selected = false;
     bool m_hovered = false;
     bool m_favorite = false;
+    QString m_hotkeyText;
 
     qreal m_hoverProg = 0.0;
     qreal m_pressProg = 0.0;

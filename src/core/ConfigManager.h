@@ -52,6 +52,16 @@ struct MonitorProfile {
     QMap<QString, ScreenWallpaperConfig> screens;
 };
 
+struct HotkeyBinding {
+    QString id;           // Stable unique action ID (e.g. "wp_<hash>", "pl_<hash>", "pl_active_toggle")
+    QString kind;         // "wallpaper", "playlist", "playlist_toggle", "playlist_next"
+    QString target;       // Wallpaper storageKey(), saved playlist name, or empty
+    QString label;        // Human-readable title shown in UI (when allowed by age filter)
+    QString screenName;   // Optional target monitor (empty = active/primary or shared)
+    QString keySequence;  // Portable QKeySequence string (e.g. "Ctrl+Alt+1")
+    bool privacyMasked = false; // Runtime flag: true for 18+/unrated wallpapers (never serialized)
+};
+
 struct AppConfig {
     DisplayMode displayMode = DisplayMode::PerMonitor;
     bool playlistSyncAllScreens = false;
@@ -74,6 +84,7 @@ struct AppConfig {
     bool autostart = false;
     FilterPreferences filters;
     PlaylistConfig playlist; // Shared/global playlist (used in Clone/Stretch or synced mode)
+    QVector<HotkeyBinding> hotkeys;
 };
 
 class ConfigManager {

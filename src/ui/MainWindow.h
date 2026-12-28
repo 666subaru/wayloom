@@ -65,6 +65,9 @@ private Q_SLOTS:
     void onResetCustomProperties();
     void onCopyPropertiesJson();
     void onSetAgeRatingOverride(const WallpaperItem &item, int ratingOverride);
+    void onAssignWallpaperHotkey(const WallpaperItem &item);
+    void onClearWallpaperHotkey(const WallpaperItem &item);
+    void refreshHotkeyBadges();
 
 private:
     void setupUi();
@@ -168,6 +171,7 @@ private:
     QPushButton *m_applyBtn = nullptr;
     QPushButton *m_favBtn = nullptr;
     QPushButton *m_openDirBtn = nullptr;
+    QPushButton *m_hotkeyBtn = nullptr;
     QLabel *m_propsSectionLbl = nullptr;
     QLabel *m_scaleRowLbl = nullptr;
     QLabel *m_backendRowLbl = nullptr;

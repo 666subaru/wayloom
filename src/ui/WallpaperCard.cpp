@@ -110,6 +110,13 @@ void WallpaperCard::setFavorite(bool favorite) {
     }
 }
 
+void WallpaperCard::setHotkeyText(const QString &hotkeyText) {
+    if (m_hotkeyText != hotkeyText) {
+        m_hotkeyText = hotkeyText;
+        update();
+    }
+}
+
 void WallpaperCard::paintEvent(QPaintEvent *) {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing, true);
@@ -201,6 +208,18 @@ void WallpaperCard::paintEvent(QPaintEvent *) {
     else if (m_item.type == WallpaperType::Application) tagTextColor = QColor(0xfc, 0xd3, 0x4d);
     p.setPen(tagTextColor);
     p.drawText(tagRect, Qt::AlignCenter, typeTxt);
+
+    // Subtle keycap badge right below the type pill when a hotkey is assigned
+    if (!m_hotkeyText.isEmpty()) {
+        const QString hkElided = tfm.elidedText(m_hotkeyText, Qt::ElideRight, qMax(40, static_cast<int>(r.width()) - 24));
+        const int kw = tfm.horizontalAdvance(hkElided) + 12;
+        const QRectF hkRect(r.left() + 6, r.top() + 25, kw, 16);
+        p.setPen(QPen(QColor(0x5b, 0x9b, 0xf8, 190), 1.0));
+        p.setBrush(QColor(18, 28, 46, 220));
+        p.drawRoundedRect(hkRect, 4, 4);
+        p.setPen(QColor(0xbf, 0xdb, 0xfe));
+        p.drawText(hkRect, Qt::AlignCenter, hkElided);
+    }
 
     // Top-right favorite star / 18+ / customizable indicator
     qreal rightX = r.right() - 6;
@@ -346,6 +365,16 @@ void WallpaperCard::contextMenuEvent(QContextMenuEvent *event) {
     auto *openAct = menu.addAction(UiIcons::icon(UiIcons::Name::FolderOpen, ink, 14), L("btn.open_dir"));
     openAct->setEnabled(!m_item.dirPath.isEmpty());
 
+    const QString hkLabel = m_hotkeyText.isEmpty()
+                                ? L("ctx.assign_hotkey")
+                                : L("ctx.edit_hotkey").arg(m_hotkeyText);
+    auto *hotkeyAct = menu.addAction(UiIcons::icon(UiIcons::Name::Keyboard, accent, 14), hkLabel);
+    QAction *clearHotkeyAct = nullptr;
+    if (!m_hotkeyText.isEmpty()) {
+        clearHotkeyAct = menu.addAction(UiIcons::icon(UiIcons::Name::Reset, QColor(0xfc, 0xa5, 0xa5), 14),
+                                        L("ctx.clear_hotkey"));
+    }
+
     menu.addSeparator();
 
     auto *ageMenu = menu.addMenu(UiIcons::icon(UiIcons::Name::Tag, ink, 14), L("ctx.set_age_rating"));
@@ -377,6 +406,10 @@ void WallpaperCard::contextMenuEvent(QContextMenuEvent *event) {
     connect(relatedAct, &QAction::triggered, this, [this]() { Q_EMIT findRelatedRequested(m_item); });
     connect(playWinAct, &QAction::triggered, this, [this]() { Q_EMIT playInWindowRequested(m_item); });
     connect(openAct, &QAction::triggered, this, [this]() { Q_EMIT openFolderRequested(m_item); });
+    connect(hotkeyAct, &QAction::triggered, this, [this]() { Q_EMIT assignHotkeyRequested(m_item); });
+    if (clearHotkeyAct) {
+        connect(clearHotkeyAct, &QAction::triggered, this, [this]() { Q_EMIT clearHotkeyRequested(m_item); });
+    }
     connect(ageEveryoneAct, &QAction::triggered, this, [this]() {
         Q_EMIT ageRatingOverrideRequested(m_item, static_cast<int>(AgeRating::Everyone));
     });

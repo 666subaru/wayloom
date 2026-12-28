@@ -344,6 +344,19 @@ QPixmap renderGlyph(UiIcons::Name name, const QColor &color, int size, qreal dpr
         p.drawRoundedRect(QRectF(13.2, 13.2, 6.8, 6.8), 1.4, 1.4);
         break;
     }
+    case UiIcons::Name::Keyboard: {
+        p.drawRoundedRect(QRectF(2.5, 5.5, 19.0, 13.0), 2.2, 2.2);
+        p.setPen(Qt::NoPen);
+        p.setBrush(color);
+        for (int i = 0; i < 5; ++i) {
+            p.drawRoundedRect(QRectF(5.0 + i * 3.0, 8.3, 1.9, 1.9), 0.5, 0.5);
+        }
+        for (int i = 0; i < 4; ++i) {
+            p.drawRoundedRect(QRectF(6.3 + i * 3.0, 11.4, 1.9, 1.9), 0.5, 0.5);
+        }
+        p.drawRoundedRect(QRectF(7.2, 14.6, 9.6, 1.8), 0.7, 0.7);
+        break;
+    }
     }
     return pm;
 }

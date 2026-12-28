@@ -195,6 +195,21 @@ AppConfig ConfigManager::load() {
         cfg.monitorProfiles.insert(it.key(), mp);
     }
 
+    for (const QJsonValue &v : root.value(QStringLiteral("hotkeys")).toArray()) {
+        if (!v.isObject()) continue;
+        const QJsonObject ho = v.toObject();
+        HotkeyBinding hb;
+        hb.id = ho.value(QStringLiteral("id")).toString().trimmed();
+        hb.kind = ho.value(QStringLiteral("kind")).toString().trimmed();
+        hb.target = ho.value(QStringLiteral("target")).toString();
+        hb.label = ho.value(QStringLiteral("label")).toString();
+        hb.screenName = ho.value(QStringLiteral("screenName")).toString();
+        hb.keySequence = ho.value(QStringLiteral("keySequence")).toString().trimmed();
+        if (!hb.id.isEmpty() && !hb.kind.isEmpty() && !hb.keySequence.isEmpty()) {
+            cfg.hotkeys.append(hb);
+        }
+    }
+
     return cfg;
 }
 
@@ -316,6 +331,20 @@ bool ConfigManager::save(const AppConfig &config) {
         profsObj.insert(it.key(), po);
     }
     root.insert(QStringLiteral("monitorProfiles"), profsObj);
+
+    QJsonArray hotkeysArr;
+    for (const HotkeyBinding &hb : config.hotkeys) {
+        if (hb.id.isEmpty() || hb.kind.isEmpty() || hb.keySequence.isEmpty()) continue;
+        QJsonObject ho;
+        ho.insert(QStringLiteral("id"), hb.id);
+        ho.insert(QStringLiteral("kind"), hb.kind);
+        ho.insert(QStringLiteral("target"), hb.target);
+        ho.insert(QStringLiteral("label"), hb.label);
+        ho.insert(QStringLiteral("screenName"), hb.screenName);
+        ho.insert(QStringLiteral("keySequence"), hb.keySequence);
+        hotkeysArr.append(ho);
+    }
+    root.insert(QStringLiteral("hotkeys"), hotkeysArr);
 
     QFile file(configFilePath());
     if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {

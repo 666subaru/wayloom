@@ -153,6 +153,12 @@ int main(int argc, char *argv[]) {
     QCommandLineOption selfTestOpt(QStringLiteral("self-test"),
                                    QStringLiteral("Launch UI, capture diagnostic screenshots and runtime warnings to <dir>, then exit."),
                                    QStringLiteral("dir"));
+    QCommandLineOption hotkeyOpt(QStringLiteral("hotkey"),
+                                 QStringLiteral("Trigger a saved Wayloom hotkey binding by its ID (forwards to running instance if active)."),
+                                 QStringLiteral("id"));
+    QCommandLineOption playlistOpt(QStringLiteral("playlist"),
+                                   QStringLiteral("Load and start a saved named playlist (forwards to running instance if active)."),
+                                   QStringLiteral("name"));
 
     parser.addOption(scanOpt);
     parser.addOption(restoreOpt);
@@ -165,6 +171,8 @@ int main(int argc, char *argv[]) {
     parser.addOption(testPauseOpt);
     parser.addOption(saveFrameOpt);
     parser.addOption(selfTestOpt);
+    parser.addOption(hotkeyOpt);
+    parser.addOption(playlistOpt);
     parser.process(app);
 
     if (parser.isSet(scanOpt)) {
@@ -343,9 +351,28 @@ int main(int argc, char *argv[]) {
         return exitCode;
     }
 
-    const bool isNormalGuiLaunch = !parser.isSet(selfTestOpt) && !parser.isSet(setOpt);
+    const bool isIpcCommand = parser.isSet(hotkeyOpt) || parser.isSet(playlistOpt);
+    const bool isNormalGuiLaunch = !parser.isSet(selfTestOpt) && !parser.isSet(setOpt) && !isIpcCommand;
     const QString ipcName = QStringLiteral("wayloom_single_instance_v1");
     QLocalServer ipcServer;
+
+    if (isIpcCommand) {
+        QLocalSocket probe;
+        probe.connectToServer(ipcName);
+        if (probe.waitForConnected(350)) {
+            QByteArray cmd;
+            if (parser.isSet(hotkeyOpt)) {
+                cmd = QByteArrayLiteral("HOTKEY:") + parser.value(hotkeyOpt).toUtf8() + '\n';
+            } else if (parser.isSet(playlistOpt)) {
+                cmd = QByteArrayLiteral("PLAYLIST:") + parser.value(playlistOpt).toUtf8() + '\n';
+            }
+            probe.write(cmd);
+            probe.flush();
+            probe.waitForBytesWritten(350);
+            probe.disconnectFromServer();
+            return 0;
+        }
+    }
 
     if (isNormalGuiLaunch) {
         QLocalSocket probe;
@@ -415,6 +442,17 @@ int main(int argc, char *argv[]) {
 
     wayloom::MainWindow mainWindow(&manager);
 
+    if (isNormalGuiLaunch || isIpcCommand) {
+        manager.syncHotkeys();
+    }
+
+    if (parser.isSet(hotkeyOpt)) {
+        manager.triggerHotkeyById(parser.value(hotkeyOpt));
+    } else if (parser.isSet(playlistOpt)) {
+        manager.startNamedPlaylist(parser.value(playlistOpt),
+                                   parser.isSet(screenOpt) ? parser.value(screenOpt) : QString());
+    }
+
     // Defer saved wallpaper restoration until Qt's event loop is running and Wayland/PipeWire settle
     if (parser.isSet(restoreOpt)) {
         manager.restoreSavedWallpapersDeferred();
@@ -423,11 +461,17 @@ int main(int argc, char *argv[]) {
     if (isNormalGuiLaunch && ipcServer.isListening()) {
         QObject::connect(&ipcServer, &QLocalServer::newConnection, &mainWindow, [&]() {
             while (QLocalSocket *client = ipcServer.nextPendingConnection()) {
-                QObject::connect(client, &QLocalSocket::readyRead, client, [client, &mainWindow]() {
-                    client->readAll();
-                    mainWindow.showNormal();
-                    mainWindow.raise();
-                    mainWindow.activateWindow();
+                QObject::connect(client, &QLocalSocket::readyRead, client, [client, &mainWindow, &manager]() {
+                    const QString payload = QString::fromUtf8(client->readAll()).trimmed();
+                    if (payload.startsWith(QLatin1String("HOTKEY:"))) {
+                        manager.triggerHotkeyById(payload.mid(7).trimmed());
+                    } else if (payload.startsWith(QLatin1String("PLAYLIST:"))) {
+                        manager.startNamedPlaylist(payload.mid(9).trimmed());
+                    } else {
+                        mainWindow.showNormal();
+                        mainWindow.raise();
+                        mainWindow.activateWindow();
+                    }
                     client->disconnectFromServer();
                 });
                 QObject::connect(client, &QLocalSocket::disconnected, client, &QObject::deleteLater);

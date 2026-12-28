@@ -26,6 +26,7 @@ private Q_SLOTS:
     void onRemoveFolder();
     void onAutoTuneClicked();
     void refreshLogs();
+    void refreshHotkeysList();
 
 private:
     WallpaperManager *m_manager = nullptr;
@@ -50,6 +51,11 @@ private:
     // Logs
     QComboBox *m_logSourceCombo = nullptr;
     QPlainTextEdit *m_logView = nullptr;
+
+    // Hotkeys
+    QListWidget *m_hotkeysList = nullptr;
+    QPushButton *m_editHotkeyBtn = nullptr;
+    QPushButton *m_removeHotkeyBtn = nullptr;
 };
 
 } // namespace wayloom

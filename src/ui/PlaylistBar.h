@@ -30,7 +30,8 @@ Q_SIGNALS:
 private Q_SLOTS:
     void onTogglePlay();
     void onConfigure();
-    void onSaveNamed();
+    void onHotkeys();
+    bool onSaveNamed();
     void onLoadNamed();
     void onClear();
 
@@ -44,6 +45,7 @@ private:
     QPushButton *m_playBtn = nullptr;
     QPushButton *m_nextBtn = nullptr;
     QPushButton *m_configBtn = nullptr;
+    QPushButton *m_hotkeysBtn = nullptr;
     QPushButton *m_saveBtn = nullptr;
     QPushButton *m_loadBtn = nullptr;
     QPushButton *m_clearBtn = nullptr;

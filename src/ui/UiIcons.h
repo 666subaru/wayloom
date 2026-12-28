@@ -37,7 +37,8 @@ public:
         VolumeOff,
         WindowPlay,
         Tag,
-        Grid
+        Grid,
+        Keyboard
     };
 
     static QIcon icon(Name name, const QColor &color = QColor(0xd5, 0xdb, 0xe5), int size = 16);

@@ -1,7 +1,9 @@
 #include "SettingsDialog.h"
 
 #include "backends/ProtonBridgeBackend.h"
+#include "core/HotkeyManager.h"
 #include "core/I18n.h"
+#include "ui/HotkeyDialog.h"
 #include "ui/UiIcons.h"
 
 #include <QApplication>
@@ -387,6 +389,98 @@ SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
     logLayout->addWidget(m_logView, 1);
     tabs->addTab(logTab, L("set.tab_logs"));
 
+    // ================= TAB 5: HOTKEYS =================
+    auto *hkTab = new QWidget(tabs);
+    auto *hkLayout = new QVBoxLayout(hkTab);
+    hkLayout->setContentsMargins(16, 16, 16, 16);
+    hkLayout->setSpacing(10);
+
+    auto *hkBackendLbl = new QLabel(hkTab);
+    hkBackendLbl->setWordWrap(true);
+    hkBackendLbl->setStyleSheet(QStringLiteral(
+        "background:#14161b; border:1px solid #262b35; border-radius:6px; "
+        "padding:8px 12px; color:#cbd5e1; font-size:11px;"));
+    if (m_manager->hotkeyManager()) {
+        hkBackendLbl->setText(L("hk.backend_label").arg(m_manager->hotkeyManager()->backendDisplayName()));
+    }
+    hkLayout->addWidget(hkBackendLbl);
+
+    auto *hkHint = new QLabel(L("hk.settings_hint"), hkTab);
+    hkHint->setWordWrap(true);
+    hkHint->setStyleSheet(QStringLiteral("color:#9aa2b0; font-size:11px;"));
+    hkLayout->addWidget(hkHint);
+
+    m_hotkeysList = new QListWidget(hkTab);
+    m_hotkeysList->setAlternatingRowColors(false);
+    connect(m_hotkeysList, &QListWidget::currentRowChanged, this, [this](int row) {
+        const bool hasSel = (row >= 0 && m_hotkeysList->item(row) &&
+                             !m_hotkeysList->item(row)->data(Qt::UserRole).toString().isEmpty());
+        if (m_editHotkeyBtn) m_editHotkeyBtn->setEnabled(hasSel);
+        if (m_removeHotkeyBtn) m_removeHotkeyBtn->setEnabled(hasSel);
+    });
+    connect(m_hotkeysList, &QListWidget::itemDoubleClicked, this, [this](QListWidgetItem *item) {
+        if (!item) return;
+        const QString id = item->data(Qt::UserRole).toString();
+        if (id.isEmpty()) return;
+        const HotkeyBinding b = m_manager->hotkeyById(id);
+        if (!b.id.isEmpty() && HotkeyCaptureDialog::editAndApply(m_manager, b, true, this)) {
+            refreshHotkeysList();
+        }
+    });
+    hkLayout->addWidget(m_hotkeysList, 1);
+
+    auto *hkBtns = new QHBoxLayout();
+    hkBtns->setSpacing(8);
+
+    m_editHotkeyBtn = new QPushButton(L("hk.change"), hkTab);
+    m_editHotkeyBtn->setIcon(UiIcons::icon(UiIcons::Name::Keyboard, QColor(0xd5, 0xdb, 0xe5), 14));
+    m_editHotkeyBtn->setEnabled(false);
+    connect(m_editHotkeyBtn, &QPushButton::clicked, this, [this]() {
+        auto *cur = m_hotkeysList ? m_hotkeysList->currentItem() : nullptr;
+        if (!cur) return;
+        const QString id = cur->data(Qt::UserRole).toString();
+        const HotkeyBinding b = m_manager->hotkeyById(id);
+        if (!b.id.isEmpty() && HotkeyCaptureDialog::editAndApply(m_manager, b, true, this)) {
+            refreshHotkeysList();
+        }
+    });
+
+    m_removeHotkeyBtn = new QPushButton(L("hk.clear"), hkTab);
+    m_removeHotkeyBtn->setIcon(UiIcons::icon(UiIcons::Name::Trash, QColor(0xfc, 0xa5, 0xa5), 14));
+    m_removeHotkeyBtn->setEnabled(false);
+    connect(m_removeHotkeyBtn, &QPushButton::clicked, this, [this]() {
+        auto *cur = m_hotkeysList ? m_hotkeysList->currentItem() : nullptr;
+        if (!cur) return;
+        const QString id = cur->data(Qt::UserRole).toString();
+        if (!id.isEmpty()) {
+            m_manager->removeHotkeyById(id);
+            refreshHotkeysList();
+        }
+    });
+
+    auto *plHkBtn = new QPushButton(L("hk.pl_dialog_title"), hkTab);
+    plHkBtn->setIcon(UiIcons::icon(UiIcons::Name::Play, QColor(0x93, 0xc5, 0xfd), 14));
+    connect(plHkBtn, &QPushButton::clicked, this, [this]() {
+        PlaylistHotkeysDialog dlg(m_manager, QString(), this);
+        dlg.exec();
+        refreshHotkeysList();
+    });
+
+    hkBtns->addWidget(m_editHotkeyBtn);
+    hkBtns->addWidget(m_removeHotkeyBtn);
+    hkBtns->addStretch(1);
+    if (m_manager->hotkeyManager() && m_manager->hotkeyManager()->canConfigurePortal()) {
+        auto *portalBtn = new QPushButton(L("hk.portal_configure"), hkTab);
+        connect(portalBtn, &QPushButton::clicked, this, [this]() {
+            m_manager->hotkeyManager()->openPortalConfiguration();
+        });
+        hkBtns->addWidget(portalBtn);
+    }
+    hkBtns->addWidget(plHkBtn);
+    hkLayout->addLayout(hkBtns);
+
+    tabs->addTab(hkTab, L("set.tab_hotkeys"));
+
     root->addWidget(tabs, 1);
 
     // Bottom OK / Cancel
@@ -457,6 +551,7 @@ SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
     root->addLayout(btnRow);
 
     refreshLogs();
+    refreshHotkeysList();
 }
 
 void SettingsDialog::onAutoTuneClicked() {
@@ -496,6 +591,38 @@ void SettingsDialog::refreshLogs() {
         m_logView->setPlainText(stripAnsiCodes(QString::fromUtf8(f.readAll())));
     } else {
         m_logView->setPlainText(L("set.log_missing").arg(path));
+    }
+}
+
+void SettingsDialog::refreshHotkeysList() {
+    if (!m_hotkeysList || !m_manager) return;
+    m_hotkeysList->clear();
+    if (m_editHotkeyBtn) m_editHotkeyBtn->setEnabled(false);
+    if (m_removeHotkeyBtn) m_removeHotkeyBtn->setEnabled(false);
+
+    const auto &hotkeys = m_manager->config().hotkeys;
+    if (hotkeys.isEmpty()) {
+        auto *empty = new QListWidgetItem(L("hk.none_assigned"), m_hotkeysList);
+        empty->setFlags(Qt::NoItemFlags);
+        return;
+    }
+
+    for (const HotkeyBinding &hb : hotkeys) {
+        QString kindTxt = L("hk.kind_wallpaper");
+        if (hb.kind == QLatin1String("playlist")) kindTxt = L("hk.kind_playlist");
+        else if (hb.kind == QLatin1String("playlist_toggle")) kindTxt = L("hk.kind_pl_toggle");
+        else if (hb.kind == QLatin1String("playlist_next")) kindTxt = L("hk.kind_pl_next");
+
+        const QString title = m_manager->displayLabelForHotkey(hb);
+        const QString mon = hb.screenName.isEmpty() ? L("hk.monitor_active") : hb.screenName;
+        const bool isBuiltinPlAction = (hb.kind == QLatin1String("playlist_toggle") ||
+                                        hb.kind == QLatin1String("playlist_next"));
+        const QString rowText = isBuiltinPlAction
+                                    ? QStringLiteral("[%1]  %2  (%3)").arg(hb.keySequence, kindTxt, mon)
+                                    : QStringLiteral("[%1]  %2 — %3  (%4)")
+                                          .arg(hb.keySequence, kindTxt, title.isEmpty() ? kindTxt : title, mon);
+        auto *item = new QListWidgetItem(rowText, m_hotkeysList);
+        item->setData(Qt::UserRole, hb.id);
     }
 }
 

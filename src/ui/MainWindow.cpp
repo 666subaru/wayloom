@@ -3,6 +3,7 @@
 
 #include "core/I18n.h"
 #include "core/WorkshopScanner.h"
+#include "ui/HotkeyDialog.h"
 #include "ui/MonitorDialog.h"
 #include "ui/SettingsDialog.h"
 #include "ui/UiIcons.h"
@@ -197,10 +198,15 @@ MainWindow::MainWindow(WallpaperManager *manager, QWidget *parent)
     setupUi();
     setupTrayIcon();
     setupWorkshopWatcher();
+    if (m_manager && m_manager->hotkeyManager()) {
+        m_manager->hotkeyManager()->setInAppHost(this);
+    }
     populateScreens();
     loadFilterUiFromConfig();
     retranslateUi();
     refreshLibrary();
+
+    connect(m_manager, &WallpaperManager::hotkeysChanged, this, &MainWindow::refreshHotkeyBadges);
 
     connect(m_manager, &WallpaperManager::statusChanged, this, [this](const QString &msg) {
         statusBar()->showMessage(msg, 8000);
@@ -384,8 +390,12 @@ void MainWindow::setupUi() {
     m_screenCombo = new QComboBox(header);
     m_screenCombo->setMinimumWidth(165);
     connect(m_screenCombo, &QComboBox::currentIndexChanged, this, [this]() {
+        const QString scrName = m_screenCombo->currentData().toString();
+        if (m_manager) {
+            m_manager->setPreferredScreenName(scrName);
+        }
         if (m_playlistBar) {
-            m_playlistBar->setActiveScreenName(m_screenCombo->currentData().toString());
+            m_playlistBar->setActiveScreenName(scrName);
         }
         syncInspectorToActiveWallpaper();
     });
@@ -769,6 +779,17 @@ void MainWindow::setupUi() {
     subActions->addWidget(m_openDirBtn);
     dLayout->addLayout(subActions);
 
+    m_hotkeyBtn = new QPushButton(detailInner);
+    m_hotkeyBtn->setIcon(UiIcons::icon(UiIcons::Name::Keyboard, ghostInk, 14));
+    m_hotkeyBtn->setIconSize(QSize(14, 14));
+    m_hotkeyBtn->setEnabled(false);
+    connect(m_hotkeyBtn, &QPushButton::clicked, this, [this]() {
+        if (m_selectedItem.isValid()) {
+            onAssignWallpaperHotkey(m_selectedItem);
+        }
+    });
+    dLayout->addWidget(m_hotkeyBtn);
+
     // Standard Properties
     m_propsSectionLbl = makeSectionTitle(QStringLiteral("Properties"), detailInner);
     dLayout->addWidget(m_propsSectionLbl);
@@ -1135,6 +1156,7 @@ void MainWindow::retranslateUi() {
     m_applyBtn->setText(L("btn.apply"));
     m_favBtn->setText(L("btn.fav_add"));
     m_openDirBtn->setText(L("btn.open_dir"));
+    if (m_hotkeyBtn) m_hotkeyBtn->setText(L("ctx.assign_hotkey"));
     m_flipCheck->setText(L("prop.flip"));
     if (m_interactiveCheck) m_interactiveCheck->setText(L("prop.interactive"));
     m_muteCheck->setText(L("prop.mute"));
@@ -1256,6 +1278,9 @@ void MainWindow::populateScreens() {
     }
     if (m_playlistBar) {
         m_playlistBar->setActiveScreenName(m_screenCombo->currentData().toString());
+    }
+    if (m_manager) {
+        m_manager->setPreferredScreenName(m_screenCombo->currentData().toString());
     }
 
     // Sync standard screen controls from saved config for active screen
@@ -1383,6 +1408,9 @@ void MainWindow::onSetAgeRatingOverride(const WallpaperItem &item, int ratingOve
         }
     }
     m_manager->saveConfig();
+    if (!m_manager->hotkeyForWallpaper(key).id.isEmpty()) {
+        m_manager->syncHotkeys();
+    }
 
     WallpaperItem updated = itemCopy;
     for (WallpaperItem &it : m_allItems) {
@@ -1661,6 +1689,10 @@ void MainWindow::rebuildGrid() {
         const int localIdx = i - startIdx;
         const bool isFav = m_manager->config().favorites.contains(itemKey(filtered[i]));
         auto *card = new WallpaperCard(filtered[i], isFav, tileSize, m_gridContainer);
+        const HotkeyBinding hk = m_manager->hotkeyForWallpaper(itemKey(filtered[i]));
+        if (!hk.keySequence.isEmpty()) {
+            card->setHotkeyText(hk.keySequence);
+        }
         if (m_selectedItem.isValid() && itemKey(filtered[i]) == itemKey(m_selectedItem)) {
             card->setSelected(true);
         }
@@ -1676,6 +1708,8 @@ void MainWindow::rebuildGrid() {
             onCardClicked(item);
             onToggleFavorite();
         });
+        connect(card, &WallpaperCard::assignHotkeyRequested, this, &MainWindow::onAssignWallpaperHotkey);
+        connect(card, &WallpaperCard::clearHotkeyRequested, this, &MainWindow::onClearWallpaperHotkey);
         connect(card, &WallpaperCard::openInWorkshopRequested, this, [this](const WallpaperItem &item) {
             bool allDigits = !item.id.isEmpty();
             for (const QChar c : item.id) {
@@ -2080,6 +2114,10 @@ void MainWindow::clearInspector() {
     m_applyBtn->setEnabled(false);
     m_favBtn->setEnabled(false);
     m_openDirBtn->setEnabled(false);
+    if (m_hotkeyBtn) {
+        m_hotkeyBtn->setEnabled(false);
+        m_hotkeyBtn->setText(L("ctx.assign_hotkey"));
+    }
     m_customPropsSectionLbl->hide();
     m_customPropsWidget->hide();
     m_resetPropsBtn->hide();
@@ -2183,6 +2221,15 @@ void MainWindow::updateInspector(const WallpaperItem &item) {
     m_favBtn->setEnabled(item.isValid());
     m_openDirBtn->setEnabled(!item.dirPath.isEmpty());
     m_applyBtn->setEnabled(item.isValid());
+    if (m_hotkeyBtn) {
+        m_hotkeyBtn->setEnabled(item.isValid());
+        const HotkeyBinding hk = m_manager->hotkeyForWallpaper(itemKey(item));
+        const bool hasHk = !hk.keySequence.isEmpty();
+        m_hotkeyBtn->setText(hasHk ? L("ctx.edit_hotkey").arg(hk.keySequence) : L("ctx.assign_hotkey"));
+        m_hotkeyBtn->setIcon(UiIcons::icon(
+            UiIcons::Name::Keyboard,
+            hasHk ? QColor(0x60, 0xa5, 0xfa) : QColor(0xc8, 0xd0, 0xdc), 14));
+    }
 
     rebuildCustomPropertiesUi(item);
 }
@@ -2297,6 +2344,55 @@ void MainWindow::onResetCustomProperties() {
     m_manager->saveConfig();
     rebuildCustomPropertiesUi(m_selectedItem);
     statusBar()->showMessage(L("msg.props_reset"), 4000);
+}
+
+void MainWindow::onAssignWallpaperHotkey(const WallpaperItem &item) {
+    if (!m_manager || !item.isValid()) return;
+    const WallpaperItem itemCopy = item;
+    const QString key = itemKey(itemCopy);
+    HotkeyBinding b = m_manager->hotkeyForWallpaper(key);
+    if (b.id.isEmpty()) {
+        b.id = HotkeyManager::makeWallpaperId(key);
+        b.kind = QStringLiteral("wallpaper");
+        b.target = key;
+    }
+    b.label = itemCopy.title;
+    if (HotkeyCaptureDialog::editAndApply(m_manager, b, true, this)) {
+        const HotkeyBinding updated = m_manager->hotkeyForWallpaper(key);
+        if (!updated.keySequence.isEmpty()) {
+            statusBar()->showMessage(L("hk.saved_status").arg(itemCopy.title, updated.keySequence), 5000);
+        } else {
+            statusBar()->showMessage(L("hk.removed_status").arg(itemCopy.title), 4000);
+        }
+    }
+}
+
+void MainWindow::onClearWallpaperHotkey(const WallpaperItem &item) {
+    if (!m_manager || !item.isValid()) return;
+    const WallpaperItem itemCopy = item;
+    const QString key = itemKey(itemCopy);
+    const HotkeyBinding b = m_manager->hotkeyForWallpaper(key);
+    if (!b.id.isEmpty()) {
+        m_manager->removeHotkeyById(b.id);
+        statusBar()->showMessage(L("hk.removed_status").arg(itemCopy.title), 4000);
+    }
+}
+
+void MainWindow::refreshHotkeyBadges() {
+    if (!m_manager) return;
+    for (WallpaperCard *c : m_cards) {
+        if (!c) continue;
+        const HotkeyBinding hk = m_manager->hotkeyForWallpaper(itemKey(c->item()));
+        c->setHotkeyText(hk.keySequence);
+    }
+    if (m_selectedItem.isValid() && m_hotkeyBtn) {
+        const HotkeyBinding hk = m_manager->hotkeyForWallpaper(itemKey(m_selectedItem));
+        const bool hasHk = !hk.keySequence.isEmpty();
+        m_hotkeyBtn->setText(hasHk ? L("ctx.edit_hotkey").arg(hk.keySequence) : L("ctx.assign_hotkey"));
+        m_hotkeyBtn->setIcon(UiIcons::icon(
+            UiIcons::Name::Keyboard,
+            hasHk ? QColor(0x60, 0xa5, 0xfa) : QColor(0xc8, 0xd0, 0xdc), 14));
+    }
 }
 
 void MainWindow::onCopyPropertiesJson() {

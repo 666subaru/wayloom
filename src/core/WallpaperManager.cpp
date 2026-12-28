@@ -30,7 +30,10 @@ WallpaperManager::WallpaperManager(QObject *parent)
     , m_config(ConfigManager::load())
     , m_powerTimer(new QTimer(this))
     , m_fullscreenMonitor(new FullscreenMonitor(this))
-    , m_restoreTimer(new QTimer(this)) {
+    , m_restoreTimer(new QTimer(this))
+    , m_hotkeyManager(new HotkeyManager(this)) {
+    connect(m_hotkeyManager, &HotkeyManager::hotkeyTriggered, this, &WallpaperManager::triggerHotkeyById);
+    connect(m_hotkeyManager, &HotkeyManager::statusMessage, this, &WallpaperManager::statusChanged);
     connect(m_powerTimer, &QTimer::timeout, this, &WallpaperManager::onPowerMonitorTick);
     m_powerTimer->start(2000);
 
@@ -963,6 +966,7 @@ void WallpaperManager::startPlaylist(const QString &screenName) {
     }
 
     pc.active = true;
+    runner.activeNamedPlaylist.clear();
     runner.advanceDeferred = false;
     saveConfig();
 
@@ -978,6 +982,7 @@ void WallpaperManager::stopPlaylist(const QString &screenName) {
         auto &runner = m_playlistRunners[plKey];
         if (runner.timer) runner.timer->stop();
         runner.advanceDeferred = false;
+        runner.activeNamedPlaylist.clear();
     }
     PlaylistConfig &pc = playlistConfigForScreen(screenName);
     pc.active = false;
@@ -989,6 +994,7 @@ void WallpaperManager::stopAllPlaylists() {
     for (auto it = m_playlistRunners.begin(); it != m_playlistRunners.end(); ++it) {
         if (it->timer) it->timer->stop();
         it->advanceDeferred = false;
+        it->activeNamedPlaylist.clear();
     }
     m_config.playlist.active = false;
     for (auto it = m_config.screenPlaylists.begin(); it != m_config.screenPlaylists.end(); ++it) {
@@ -1027,6 +1033,298 @@ bool WallpaperManager::isPlaylistRunning(const QString &screenName) const {
     const QString plKey = playlistKeyForScreen(screenName);
     auto it = m_playlistRunners.constFind(plKey);
     return it != m_playlistRunners.constEnd() && it->timer && it->timer->isActive();
+}
+
+QString WallpaperManager::activeNamedPlaylist(const QString &screenName) const {
+    const QString plKey = playlistKeyForScreen(screenName);
+    auto it = m_playlistRunners.constFind(plKey);
+    if (it != m_playlistRunners.constEnd() && it->timer && it->timer->isActive()) {
+        return it->activeNamedPlaylist;
+    }
+    return {};
+}
+
+bool WallpaperManager::startNamedPlaylist(const QString &playlistName, const QString &screenName) {
+    const auto &saved = m_config.playlist.savedPlaylists;
+    if (!saved.contains(playlistName)) {
+        Q_EMIT errorOccurred(L("hk.err_playlist_missing").arg(playlistName));
+        return false;
+    }
+    const QStringList items = saved.value(playlistName);
+    if (items.isEmpty()) {
+        Q_EMIT errorOccurred(L("hk.err_playlist_missing").arg(playlistName));
+        return false;
+    }
+
+    // Play the saved playlist directly via runner.activeNamedPlaylist WITHOUT overwriting
+    // the user's unsaved working playlist items in PlaylistBar!
+    const QString effScreen = screenName.isEmpty() ? m_preferredScreenName : screenName;
+    const QString plKey = playlistKeyForScreen(effScreen);
+    const PlaylistConfig &pc = playlistConfigForScreen(effScreen);
+
+    auto &runner = m_playlistRunners[plKey];
+    if (!runner.timer) {
+        runner.timer = new QTimer(this);
+        connect(runner.timer, &QTimer::timeout, this, [this, plKey]() {
+            if (isPlaylistKeyBlocked(plKey)) {
+                auto &r = m_playlistRunners[plKey];
+                if (!r.advanceDeferred) {
+                    r.advanceDeferred = true;
+                    Q_EMIT statusChanged(QStringLiteral("Tam ekran uygulama/kilit aktif — oynatma listesi geçişi ertelendi."));
+                }
+                return;
+            }
+            m_playlistRunners[plKey].advanceDeferred = false;
+            advancePlaylistKey(plKey, false);
+        });
+    }
+
+    runner.activeNamedPlaylist = playlistName;
+    runner.currentIndex = -1;
+    runner.advanceDeferred = false;
+
+    const int intervalMs = qMax(1, pc.intervalMinutes) * 60 * 1000;
+    runner.timer->start(intervalMs);
+    advancePlaylistKey(plKey, true);
+    Q_EMIT playlistStateChanged(plKey, true, runner.currentIndex);
+    return true;
+}
+
+void WallpaperManager::deleteSavedPlaylist(const QString &playlistName) {
+    if (playlistName.isEmpty()) return;
+    // Stop any runner currently playing this deleted named playlist
+    QStringList affectedKeys;
+    for (auto it = m_playlistRunners.constBegin(); it != m_playlistRunners.constEnd(); ++it) {
+        if (it->activeNamedPlaylist == playlistName) {
+            affectedKeys.append(it.key());
+        }
+    }
+    for (const QString &plKey : affectedKeys) {
+        stopPlaylist(plKey == QLatin1String(kSharedPlaylistKey) ? QString() : plKey);
+    }
+
+    m_config.playlist.savedPlaylists.remove(playlistName);
+    saveConfig();
+    removeHotkeyById(HotkeyManager::makePlaylistId(playlistName));
+}
+
+AgeRating WallpaperManager::effectiveAgeRatingForKey(const QString &storageKey) const {
+    if (storageKey.isEmpty()) {
+        return AgeRating::Unknown;
+    }
+    const auto ovIt = m_config.ageRatingOverrides.constFind(storageKey);
+    if (ovIt != m_config.ageRatingOverrides.constEnd() && ovIt.value() != AgeRating::Unknown) {
+        return ovIt.value();
+    }
+
+    WorkshopScanner scanner;
+    if (QFileInfo::exists(storageKey + QStringLiteral("/project.json"))) {
+        const WallpaperItem item = scanner.parseDirectory(storageKey, WallpaperSource::SteamWorkshop);
+        return item.isValid() ? item.ageRating : AgeRating::Unknown;
+    }
+    if (QFileInfo::exists(storageKey)) {
+        const WallpaperItem item = scanner.createFromVideoFile(storageKey);
+        return item.isValid() ? item.ageRating : AgeRating::Unknown;
+    }
+    return AgeRating::Unknown;
+}
+
+bool WallpaperManager::isHotkeySensitive(const HotkeyBinding &binding) const {
+    if (binding.kind != QLatin1String("wallpaper")) {
+        return false;
+    }
+    const AgeRating r = effectiveAgeRatingForKey(binding.target);
+    return (r == AgeRating::Mature || r == AgeRating::Unknown);
+}
+
+QString WallpaperManager::displayLabelForHotkey(const HotkeyBinding &binding) const {
+    if (binding.kind == QLatin1String("wallpaper") && !m_config.filters.showMature) {
+        const AgeRating r = effectiveAgeRatingForKey(binding.target);
+        if (r == AgeRating::Mature) {
+            return L("hk.hidden_mature");
+        }
+        if (r == AgeRating::Unknown) {
+            return L("hk.hidden_unknown");
+        }
+    }
+    return binding.label.isEmpty() ? binding.target : binding.label;
+}
+
+void WallpaperManager::syncHotkeys() {
+    if (!m_hotkeyManager) return;
+    QVector<HotkeyBinding> prepared;
+    prepared.reserve(m_config.hotkeys.size());
+    for (HotkeyBinding hb : m_config.hotkeys) {
+        // Always mask 18+ and unrated wallpaper titles before sending to KDE KGlobalAccel / XDG Portal
+        hb.privacyMasked = isHotkeySensitive(hb);
+        prepared.append(hb);
+    }
+    m_hotkeyManager->syncBindings(prepared);
+}
+
+HotkeyBinding WallpaperManager::hotkeyById(const QString &id) const {
+    for (const HotkeyBinding &hb : m_config.hotkeys) {
+        if (hb.id == id) {
+            return hb;
+        }
+    }
+    return {};
+}
+
+HotkeyBinding WallpaperManager::hotkeyForWallpaper(const QString &storageKey) const {
+    if (storageKey.isEmpty()) return {};
+    const QString id = HotkeyManager::makeWallpaperId(storageKey);
+    for (const HotkeyBinding &hb : m_config.hotkeys) {
+        if (hb.id == id || (hb.kind == QLatin1String("wallpaper") && hb.target == storageKey)) {
+            return hb;
+        }
+    }
+    return {};
+}
+
+HotkeyBinding WallpaperManager::hotkeyForPlaylist(const QString &playlistName) const {
+    if (playlistName.isEmpty()) return {};
+    const QString id = HotkeyManager::makePlaylistId(playlistName);
+    for (const HotkeyBinding &hb : m_config.hotkeys) {
+        if (hb.id == id || (hb.kind == QLatin1String("playlist") && hb.target == playlistName)) {
+            return hb;
+        }
+    }
+    return {};
+}
+
+QString WallpaperManager::hotkeyConflictOwner(const QString &keySequence, const QString &excludeId) const {
+    const QKeySequence norm = QKeySequence::fromString(keySequence, QKeySequence::PortableText);
+    if (norm.isEmpty()) return {};
+    const QString normStr = norm.toString(QKeySequence::PortableText);
+    for (const HotkeyBinding &hb : m_config.hotkeys) {
+        if (!excludeId.isEmpty() && hb.id == excludeId) continue;
+        const QKeySequence other = QKeySequence::fromString(hb.keySequence, QKeySequence::PortableText);
+        if (!other.isEmpty() && other.toString(QKeySequence::PortableText) == normStr) {
+            return displayLabelForHotkey(hb);
+        }
+    }
+    return {};
+}
+
+bool WallpaperManager::setHotkeyBinding(const HotkeyBinding &binding) {
+    const QKeySequence norm = QKeySequence::fromString(binding.keySequence, QKeySequence::PortableText);
+    if (binding.id.isEmpty() || binding.kind.isEmpty() || norm.isEmpty()) {
+        removeHotkeyById(binding.id);
+        return false;
+    }
+    if (!HotkeyManager::isSafeGlobalShortcut(norm)) {
+        Q_EMIT errorOccurred(L("hk.err_unsafe_key"));
+        return false;
+    }
+
+    HotkeyBinding clean = binding;
+    clean.keySequence = norm.toString(QKeySequence::PortableText);
+    clean.privacyMasked = isHotkeySensitive(clean);
+
+    // Remove any existing binding with the same id or the same keySequence (clean handoff)
+    for (int i = m_config.hotkeys.size() - 1; i >= 0; --i) {
+        const auto &existing = m_config.hotkeys.at(i);
+        const QKeySequence exSeq = QKeySequence::fromString(existing.keySequence, QKeySequence::PortableText);
+        if (existing.id == clean.id ||
+            (!exSeq.isEmpty() && exSeq.toString(QKeySequence::PortableText) == clean.keySequence)) {
+            m_config.hotkeys.removeAt(i);
+        }
+    }
+
+    m_config.hotkeys.append(clean);
+    saveConfig();
+    syncHotkeys();
+    Q_EMIT hotkeysChanged();
+    return true;
+}
+
+void WallpaperManager::removeHotkeyById(const QString &id) {
+    if (id.isEmpty()) return;
+    bool removed = false;
+    for (int i = m_config.hotkeys.size() - 1; i >= 0; --i) {
+        if (m_config.hotkeys.at(i).id == id) {
+            m_config.hotkeys.removeAt(i);
+            removed = true;
+        }
+    }
+    if (removed) {
+        saveConfig();
+        syncHotkeys();
+        Q_EMIT hotkeysChanged();
+    }
+}
+
+bool WallpaperManager::triggerHotkeyById(const QString &id) {
+    const HotkeyBinding binding = hotkeyById(id);
+    if (binding.id.isEmpty()) {
+        return false;
+    }
+
+    auto resolveTargetScreen = [this](const QString &preferred) -> QScreen * {
+        const QString wanted = !preferred.isEmpty() ? preferred : m_preferredScreenName;
+        if (!wanted.isEmpty()) {
+            for (QScreen *s : QGuiApplication::screens()) {
+                if (s && s->name() == wanted) return s;
+            }
+        }
+        return QGuiApplication::primaryScreen();
+    };
+
+    if (binding.kind == QLatin1String("wallpaper")) {
+        const QString safeName = displayLabelForHotkey(binding);
+        WorkshopScanner scanner;
+        WallpaperItem item;
+        if (QFileInfo::exists(binding.target + QStringLiteral("/project.json"))) {
+            item = scanner.parseDirectory(binding.target, WallpaperSource::SteamWorkshop);
+        } else if (QFileInfo::exists(binding.target)) {
+            item = scanner.createFromVideoFile(binding.target);
+        }
+        if (!item.isValid()) {
+            Q_EMIT errorOccurred(L("hk.err_wp_missing").arg(safeName));
+            return false;
+        }
+        QScreen *scr = resolveTargetScreen(binding.screenName);
+        if (!scr) return false;
+        const ScreenWallpaperConfig cfg = m_config.screens.value(scr->name());
+        const bool ok = applyWallpaper(scr, item, cfg);
+        if (ok) {
+            const QString shownTitle = (!m_config.filters.showMature && isHotkeySensitive(binding))
+                                           ? safeName
+                                           : item.title;
+            Q_EMIT statusChanged(L("hk.triggered_wp").arg(shownTitle, binding.keySequence));
+        }
+        return ok;
+    }
+
+    if (binding.kind == QLatin1String("playlist")) {
+        const QString effScreen = !binding.screenName.isEmpty() ? binding.screenName : m_preferredScreenName;
+        const bool hadWorkingItems = !playlistConfigForScreen(effScreen).items.isEmpty();
+        const bool ok = startNamedPlaylist(binding.target, binding.screenName);
+        if (ok) {
+            Q_EMIT statusChanged(hadWorkingItems
+                                     ? L("hk.triggered_pl_preserved").arg(binding.target, binding.keySequence)
+                                     : L("hk.triggered_pl").arg(binding.target, binding.keySequence));
+        }
+        return ok;
+    }
+
+    const QString effScreen = !binding.screenName.isEmpty() ? binding.screenName : m_preferredScreenName;
+    if (binding.kind == QLatin1String("playlist_toggle")) {
+        if (isPlaylistRunning(effScreen)) {
+            stopPlaylist(effScreen);
+        } else {
+            startPlaylist(effScreen);
+        }
+        return true;
+    }
+
+    if (binding.kind == QLatin1String("playlist_next")) {
+        nextPlaylistItem(effScreen);
+        return true;
+    }
+
+    return false;
 }
 
 bool WallpaperManager::isPlaylistKeyBlocked(const QString &plKey) const {
@@ -1072,23 +1370,26 @@ void WallpaperManager::advancePlaylistKey(const QString &plKey, bool manual) {
     PlaylistConfig &pc = (plKey == QLatin1String(kSharedPlaylistKey))
                              ? m_config.playlist
                              : playlistConfigForScreen(plKey);
-    if (pc.items.isEmpty()) {
+    auto &runner = m_playlistRunners[plKey];
+    const QStringList items = !runner.activeNamedPlaylist.isEmpty()
+                                  ? m_config.playlist.savedPlaylists.value(runner.activeNamedPlaylist)
+                                  : pc.items;
+    if (items.isEmpty()) {
         stopPlaylist(plKey == QLatin1String(kSharedPlaylistKey) ? QString() : plKey);
         return;
     }
 
-    auto &runner = m_playlistRunners[plKey];
-    if (pc.shuffle && pc.items.size() > 1) {
+    if (pc.shuffle && items.size() > 1) {
         int next = runner.currentIndex;
         while (next == runner.currentIndex) {
-            next = static_cast<int>(QRandomGenerator::global()->bounded(pc.items.size()));
+            next = static_cast<int>(QRandomGenerator::global()->bounded(items.size()));
         }
         runner.currentIndex = next;
     } else {
-        runner.currentIndex = (runner.currentIndex + 1) % pc.items.size();
+        runner.currentIndex = (runner.currentIndex + 1) % items.size();
     }
 
-    const QString targetPath = pc.items.at(runner.currentIndex);
+    const QString targetPath = items.at(runner.currentIndex);
     WorkshopScanner scanner;
     WallpaperItem item;
     if (QFileInfo::exists(targetPath + QStringLiteral("/project.json"))) {

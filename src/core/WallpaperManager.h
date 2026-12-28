@@ -4,6 +4,7 @@
 #include "core/ConfigManager.h"
 #include "core/FullscreenMonitor.h"
 #include "core/HardwareDetector.h"
+#include "core/HotkeyManager.h"
 #include "core/ProtonFinder.h"
 #include "core/WallpaperItem.h"
 #include "wayland/LayerHostWindow.h"
@@ -35,6 +36,7 @@ struct PlaylistRunner {
     QTimer *timer = nullptr;
     int currentIndex = -1;
     bool advanceDeferred = false;
+    QString activeNamedPlaylist; // Non-empty when playing a saved named playlist without overwriting working items
 };
 
 class WallpaperManager : public QObject {
@@ -95,6 +97,24 @@ public:
     void updatePlaylistTimer(const QString &screenName = {});
     void nextPlaylistItem(const QString &screenName = {});
     bool isPlaylistRunning(const QString &screenName = {}) const;
+    QString activeNamedPlaylist(const QString &screenName = {}) const;
+    bool startNamedPlaylist(const QString &playlistName, const QString &screenName = {});
+    void deleteSavedPlaylist(const QString &playlistName);
+
+    // Global & in-app hotkeys for wallpapers and playlists
+    HotkeyManager *hotkeyManager() const { return m_hotkeyManager; }
+    void setPreferredScreenName(const QString &screenName) { m_preferredScreenName = screenName; }
+    void syncHotkeys();
+    AgeRating effectiveAgeRatingForKey(const QString &storageKey) const;
+    bool isHotkeySensitive(const HotkeyBinding &binding) const;
+    QString displayLabelForHotkey(const HotkeyBinding &binding) const;
+    HotkeyBinding hotkeyById(const QString &id) const;
+    HotkeyBinding hotkeyForWallpaper(const QString &storageKey) const;
+    HotkeyBinding hotkeyForPlaylist(const QString &playlistName) const;
+    QString hotkeyConflictOwner(const QString &keySequence, const QString &excludeId = {}) const;
+    bool setHotkeyBinding(const HotkeyBinding &binding);
+    void removeHotkeyById(const QString &id);
+    bool triggerHotkeyById(const QString &id);
 
     void restoreSavedWallpapers();
     void restoreSavedWallpapersDeferred();
@@ -110,6 +130,7 @@ Q_SIGNALS:
     void activeWallpaperChanged(const QString &screenName, const wayloom::WallpaperItem &item);
     void displayModeChanged(wayloom::DisplayMode mode);
     void userPauseChanged(bool paused);
+    void hotkeysChanged();
 
 private Q_SLOTS:
     void onPowerMonitorTick();
@@ -160,6 +181,10 @@ private:
     quint64 m_sharedHotplugEpoch = 0;
     WallpaperItem m_pendingSharedItem;
     ScreenWallpaperConfig m_pendingSharedCfg;
+
+    // Global & in-app hotkey engine
+    HotkeyManager *m_hotkeyManager = nullptr;
+    QString m_preferredScreenName;
 };
 
 } // namespace wayloom

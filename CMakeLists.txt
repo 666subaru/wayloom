@@ -41,6 +41,8 @@ add_executable(wayloom
     src/core/ProtonFinder.cpp
     src/core/ConfigManager.h
     src/core/ConfigManager.cpp
+    src/core/HotkeyManager.h
+    src/core/HotkeyManager.cpp
     src/core/FullscreenMonitor.h
     src/core/FullscreenMonitor.cpp
     src/core/HostEnv.h
@@ -71,6 +73,8 @@ add_executable(wayloom
     src/ui/MainWindow.cpp
     src/ui/MonitorDialog.h
     src/ui/MonitorDialog.cpp
+    src/ui/HotkeyDialog.h
+    src/ui/HotkeyDialog.cpp
     src/ui/DiscoverBrowser.h
     src/ui/DiscoverBrowser.cpp
     src/ui/SettingsDialog.h

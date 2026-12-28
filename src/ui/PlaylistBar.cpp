@@ -1,6 +1,7 @@
 #include "PlaylistBar.h"
 
 #include "core/I18n.h"
+#include "ui/HotkeyDialog.h"
 #include "ui/UiIcons.h"
 
 #include <QCheckBox>
@@ -10,6 +11,7 @@
 #include <QFormLayout>
 #include <QInputDialog>
 #include <QMenu>
+#include <QMessageBox>
 #include <QPixmap>
 #include <QScrollArea>
 #include <QSpinBox>
@@ -54,6 +56,11 @@ PlaylistBar::PlaylistBar(WallpaperManager *manager, QWidget *parent)
     m_configBtn->setIcon(UiIcons::icon(UiIcons::Name::Tune, ghostInk, 14));
     m_configBtn->setIconSize(QSize(14, 14));
 
+    m_hotkeysBtn = new QPushButton(this);
+    m_hotkeysBtn->setObjectName(QStringLiteral("GhostBtn"));
+    m_hotkeysBtn->setIcon(UiIcons::icon(UiIcons::Name::Keyboard, ghostInk, 14));
+    m_hotkeysBtn->setIconSize(QSize(14, 14));
+
     m_saveBtn = new QPushButton(this);
     m_saveBtn->setObjectName(QStringLiteral("GhostBtn"));
     m_saveBtn->setIcon(UiIcons::icon(UiIcons::Name::Save, ghostInk, 14));
@@ -75,6 +82,7 @@ PlaylistBar::PlaylistBar(WallpaperManager *manager, QWidget *parent)
     });
     connect(m_addBtn, &QPushButton::clicked, this, &PlaylistBar::addSelectedRequested);
     connect(m_configBtn, &QPushButton::clicked, this, &PlaylistBar::onConfigure);
+    connect(m_hotkeysBtn, &QPushButton::clicked, this, &PlaylistBar::onHotkeys);
     connect(m_saveBtn, &QPushButton::clicked, this, &PlaylistBar::onSaveNamed);
     connect(m_loadBtn, &QPushButton::clicked, this, &PlaylistBar::onLoadNamed);
     connect(m_clearBtn, &QPushButton::clicked, this, &PlaylistBar::onClear);
@@ -99,6 +107,7 @@ PlaylistBar::PlaylistBar(WallpaperManager *manager, QWidget *parent)
     root->addWidget(m_nextBtn);
     root->addWidget(m_addBtn);
     root->addWidget(m_configBtn);
+    root->addWidget(m_hotkeysBtn);
     root->addWidget(m_saveBtn);
     root->addWidget(m_loadBtn);
     root->addWidget(m_clearBtn);
@@ -112,6 +121,7 @@ PlaylistBar::PlaylistBar(WallpaperManager *manager, QWidget *parent)
         retranslateUi();
         refreshThumbnails();
     });
+    connect(m_manager, &WallpaperManager::hotkeysChanged, this, &PlaylistBar::retranslateUi);
     connect(m_manager, &WallpaperManager::activeWallpaperChanged, this, [this](const QString &scr, const WallpaperItem &item) {
         if (m_manager->isPlaylistSyncedAllScreens() || scr == m_screenName || m_screenName.isEmpty()) {
             const QString key = item.storageKey();
@@ -129,15 +139,32 @@ void PlaylistBar::retranslateUi() {
     const QString scope = m_manager->isPlaylistSyncedAllScreens()
                               ? L("pl.all_screens_tag")
                               : m_screenName;
-    m_titleLabel->setText(scope.isEmpty()
-                              ? L("pl.title")
-                              : QStringLiteral("%1 (%2)").arg(L("pl.title"), scope));
+    const QString activeNamed = m_manager->activeNamedPlaylist(m_screenName);
+    QString titleText = scope.isEmpty()
+                            ? L("pl.title")
+                            : QStringLiteral("%1 (%2)").arg(L("pl.title"), scope);
+    if (!activeNamed.isEmpty()) {
+        titleText += QStringLiteral("  •  %1").arg(activeNamed);
+    }
+    m_titleLabel->setText(titleText);
     const bool running = m_manager->isPlaylistRunning(m_screenName);
     m_playBtn->setText(running ? L("pl.stop") : L("pl.play"));
     m_playBtn->setIcon(UiIcons::icon(running ? UiIcons::Name::Stop : UiIcons::Name::Play, Qt::white, 14));
     m_nextBtn->setToolTip(L("pl.next"));
     m_addBtn->setText(L("pl.add"));
     m_configBtn->setText(L("pl.config"));
+    int plHkCount = 0;
+    for (const HotkeyBinding &hb : m_manager->config().hotkeys) {
+        if (hb.kind == QLatin1String("playlist") ||
+            hb.kind == QLatin1String("playlist_toggle") ||
+            hb.kind == QLatin1String("playlist_next")) {
+            ++plHkCount;
+        }
+    }
+    m_hotkeysBtn->setText(plHkCount > 0
+                              ? QStringLiteral("%1 (%2)").arg(L("pl.hotkeys")).arg(plHkCount)
+                              : L("pl.hotkeys"));
+    m_hotkeysBtn->setToolTip(L("hk.pl_dialog_title"));
     m_saveBtn->setText(L("pl.save"));
     m_loadBtn->setText(L("pl.load"));
     m_clearBtn->setText(L("pl.clear"));
@@ -312,26 +339,77 @@ void PlaylistBar::onConfigure() {
     }
 }
 
-void PlaylistBar::onSaveNamed() {
+void PlaylistBar::onHotkeys() {
+    PlaylistHotkeysDialog dlg(m_manager, m_screenName, this);
+    dlg.exec();
+    retranslateUi();
+    refreshThumbnails();
+}
+
+bool PlaylistBar::onSaveNamed() {
     const PlaylistConfig &pc = m_manager->playlistConfigForScreen(m_screenName);
-    if (pc.items.isEmpty()) return;
+    if (pc.items.isEmpty()) return false;
     bool ok = false;
     const QString name = QInputDialog::getText(this, L("pl.save"), L("pl.save_prompt"),
                                                QLineEdit::Normal, L("pl.default_name"), &ok);
     if (ok && !name.trimmed().isEmpty()) {
         m_manager->config().playlist.savedPlaylists.insert(name.trimmed(), pc.items);
         m_manager->saveConfig();
+        return true;
     }
+    return false;
 }
 
 void PlaylistBar::onLoadNamed() {
     const auto &saved = m_manager->config().playlist.savedPlaylists;
     if (saved.isEmpty()) return;
+    const QStringList names = saved.keys();
+    QStringList displayItems;
+    for (const QString &n : names) {
+        const HotkeyBinding hb = m_manager->hotkeyForPlaylist(n);
+        if (!hb.keySequence.isEmpty()) {
+            displayItems.append(QStringLiteral("%1  [%2]").arg(n, hb.keySequence));
+        } else {
+            displayItems.append(n);
+        }
+    }
     bool ok = false;
     const QString choice = QInputDialog::getItem(this, L("pl.load"), L("pl.load_prompt"),
-                                                 saved.keys(), 0, false, &ok);
-    if (ok && saved.contains(choice)) {
-        m_manager->playlistConfigForScreen(m_screenName).items = saved.value(choice);
+                                                 displayItems, 0, false, &ok);
+    const int idx = displayItems.indexOf(choice);
+    if (ok && idx >= 0 && idx < names.size()) {
+        const QString name = names.at(idx);
+        const QStringList &curItems = m_manager->playlistConfigForScreen(m_screenName).items;
+        bool hasUnsaved = !curItems.isEmpty();
+        if (hasUnsaved) {
+            for (auto it = saved.constBegin(); it != saved.constEnd(); ++it) {
+                if (it.value() == curItems) {
+                    hasUnsaved = false;
+                    break;
+                }
+            }
+        }
+        if (hasUnsaved) {
+            QMessageBox box(this);
+            box.setWindowTitle(L("pl.unsaved_load_title"));
+            box.setText(L("pl.unsaved_load_msg"));
+            box.setIcon(QMessageBox::Question);
+            QPushButton *saveFirstBtn = box.addButton(L("pl.save_first"), QMessageBox::AcceptRole);
+            QPushButton *overwriteBtn = box.addButton(L("pl.overwrite"), QMessageBox::DestructiveRole);
+            QPushButton *cancelBtn = box.addButton(L("btn.cancel"), QMessageBox::RejectRole);
+            box.setDefaultButton(saveFirstBtn);
+            box.exec();
+            if (box.clickedButton() == cancelBtn) {
+                return;
+            }
+            if (box.clickedButton() == saveFirstBtn) {
+                if (!onSaveNamed()) {
+                    return;
+                }
+            }
+            Q_UNUSED(overwriteBtn);
+        }
+        m_manager->playlistConfigForScreen(m_screenName).items = saved.value(name);
         m_manager->saveConfig();
         refreshThumbnails();
     }
