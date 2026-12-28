@@ -50,7 +50,9 @@ public:
     const SystemHardwareProfile &hardware() const { return m_hw; }
     AppConfig &config() { return m_config; }
     const AppConfig &config() const { return m_config; }
-    void saveConfig();
+    void saveConfig();       // Writes to disk now
+    void saveConfigSoon();   // For sliders and spin boxes: writes once, shortly after the last change
+    void flushPendingSave(); // Writes now if saveConfigSoon() is still waiting
 
     void applyAutoHardwarePreset();
     int fpsForQualityPreset(const QString &preset) const;
@@ -173,6 +175,7 @@ private:
 
     // Deferred boot/autostart restore state
     QTimer *m_restoreTimer = nullptr;
+    QTimer *m_saveTimer = nullptr;
     int m_restoreAttempts = 0;
     bool m_restoreCompleted = false;
     bool m_restoreRequested = false;

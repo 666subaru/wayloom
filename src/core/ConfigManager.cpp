@@ -68,16 +68,28 @@ bool writeAll(int fd, const QByteArray &data) {
     return true;
 }
 
+// Follows a symlinked file (e.g. a dotfiles setup) to the file it points at, so that rename(2) replaces
+// the real file and leaves the link in place. Also resolves a link whose target does not exist yet.
+QString resolveSymlink(const QString &path) {
+    const QFileInfo fi(path);
+    if (!fi.isSymLink()) {
+        return path;
+    }
+    const QString canonical = fi.canonicalFilePath();
+    return canonical.isEmpty() ? fi.symLinkTarget() : canonical;
+}
+
 // Crash- and power-loss-safe atomic file writer:
 // 1. Creates a sibling temp file with O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC directly at target mode
 // 2. Writes full payload handling EINTR/short writes
 // 3. fsync()s file data+metadata to storage before close()
 // 4. Atomically swaps via rename(2)
 // 5. fsync()s parent directory so the rename entry is durable across power cuts
-bool atomicWriteFile(const QString &targetPath, const QByteArray &data, mode_t mode) {
-    const QFileInfo fi(targetPath);
-    const QString dirPath = fi.absolutePath();
-    if (!QDir().mkpath(dirPath)) {
+bool atomicWriteFile(const QString &path, const QByteArray &data, mode_t mode) {
+    const QString targetPath = resolveSymlink(path);
+    const QString dirPath = QFileInfo(targetPath).absolutePath();
+    // Only create our own directory. A link into a missing directory (e.g. an unmounted drive) must fail.
+    if (targetPath == path ? !QDir().mkpath(dirPath) : !QDir(dirPath).exists()) {
         return false;
     }
 
@@ -149,11 +161,11 @@ bool readValidJsonObject(const QString &path, QJsonObject &outObj, QByteArray *r
     return true;
 }
 
-void cleanupStaleTempFiles(const QString &dirPath) {
-    QDir dir(dirPath);
-    const QFileInfoList entries = dir.entryInfoList(
-        {QStringLiteral("config.json.tmp.*"), QStringLiteral("config.json.bak.tmp.*")},
-        QDir::Files | QDir::NoSymLinks);
+// Removes temp files a crashed atomicWriteFile() left next to the file
+void cleanupStaleTempFiles(const QString &path) {
+    const QFileInfo target(resolveSymlink(path));
+    const QFileInfoList entries = QDir(target.absolutePath()).entryInfoList(
+        {target.fileName() + QStringLiteral(".tmp.*")}, QDir::Files | QDir::NoSymLinks);
     const QDateTime cutoff = QDateTime::currentDateTimeUtc().addSecs(-60);
     for (const QFileInfo &fi : entries) {
         if (fi.lastModified().toUTC() < cutoff) {
@@ -213,19 +225,23 @@ AppConfig ConfigManager::load() {
     AppConfig cfg;
     const QString cfgPath = configFilePath();
     const QString bakPath = cfgPath + QStringLiteral(".bak");
-    cleanupStaleTempFiles(QFileInfo(cfgPath).absolutePath());
+    cleanupStaleTempFiles(cfgPath);
+    cleanupStaleTempFiles(bakPath);
 
     QJsonObject root;
     if (!readValidJsonObject(cfgPath, root)) {
-        const bool primaryExisted = QFileInfo::exists(cfgPath);
-        if (primaryExisted) {
-            qWarning() << "[ConfigManager] Primary config.json is empty or corrupted; attempting backup recovery.";
-            QFile broken(cfgPath);
-            if (broken.open(QIODevice::ReadOnly)) {
-                const QByteArray brokenBytes = broken.read(kMaxConfigBytes);
-                if (!brokenBytes.isEmpty()) {
-                    atomicWriteFile(cfgPath + QStringLiteral(".corrupt"), brokenBytes, 0600);
-                }
+        // save() never leaves config.json missing, not even after a crash. If it is missing, this is a first
+        // run or the user deleted it to reset the settings, so do not bring the old ones back.
+        if (!QFileInfo::exists(cfgPath)) {
+            return cfg;
+        }
+
+        qWarning() << "[ConfigManager] Primary config.json is empty or corrupted; attempting backup recovery.";
+        QFile broken(cfgPath);
+        if (broken.open(QIODevice::ReadOnly)) {
+            const QByteArray brokenBytes = broken.read(kMaxConfigBytes);
+            if (!brokenBytes.isEmpty()) {
+                atomicWriteFile(cfgPath + QStringLiteral(".corrupt"), brokenBytes, 0600);
             }
         }
 
@@ -538,6 +554,9 @@ bool ConfigManager::save(const AppConfig &config) {
     QByteArray prevRaw;
     const bool hadValidPrimary = readValidJsonObject(cfgPath, prevObj, &prevRaw);
     if (hadValidPrimary) {
+        if (prevRaw == payload) {
+            return true; // Nothing changed: skip the slow disk sync
+        }
         QJsonObject bakObj;
         QByteArray bakRaw;
         if (!readValidJsonObject(bakPath, bakObj, &bakRaw) || bakRaw != prevRaw) {
@@ -549,8 +568,9 @@ bool ConfigManager::save(const AppConfig &config) {
         return false;
     }
 
-    // On first-ever save (when no backup existed yet), also seed config.json.bak so recovery is immediate
-    if (!hadValidPrimary && !QFileInfo::exists(bakPath)) {
+    // Without a valid previous config (first save, or after a reset), seed the backup from the new settings:
+    // recovery works at once and can never return settings from before the reset
+    if (!hadValidPrimary) {
         atomicWriteFile(bakPath, payload, 0600);
     }
     return true;

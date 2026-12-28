@@ -31,6 +31,7 @@ WallpaperManager::WallpaperManager(QObject *parent)
     , m_powerTimer(new QTimer(this))
     , m_fullscreenMonitor(new FullscreenMonitor(this))
     , m_restoreTimer(new QTimer(this))
+    , m_saveTimer(new QTimer(this))
     , m_hotkeyManager(new HotkeyManager(this)) {
     connect(m_hotkeyManager, &HotkeyManager::hotkeyTriggered, this, &WallpaperManager::triggerHotkeyById);
     connect(m_hotkeyManager, &HotkeyManager::statusMessage, this, &WallpaperManager::statusChanged);
@@ -47,6 +48,11 @@ WallpaperManager::WallpaperManager(QObject *parent)
             });
     m_fullscreenMonitor->start();
 
+    // Every save syncs to disk (~30 ms), so continuous controls must not save on each step
+    m_saveTimer->setSingleShot(true);
+    m_saveTimer->setInterval(400);
+    connect(m_saveTimer, &QTimer::timeout, this, &WallpaperManager::saveConfig);
+
     m_restoreTimer->setInterval(800);
     connect(m_restoreTimer, &QTimer::timeout, this, &WallpaperManager::onRestoreReadinessTick);
 
@@ -55,12 +61,24 @@ WallpaperManager::WallpaperManager(QObject *parent)
 }
 
 WallpaperManager::~WallpaperManager() {
+    flushPendingSave();
     stopAllPlaylists();
     stopAll();
 }
 
 void WallpaperManager::saveConfig() {
+    m_saveTimer->stop();
     ConfigManager::save(m_config);
+}
+
+void WallpaperManager::saveConfigSoon() {
+    m_saveTimer->start();
+}
+
+void WallpaperManager::flushPendingSave() {
+    if (m_saveTimer->isActive()) {
+        saveConfig();
+    }
 }
 
 int WallpaperManager::fpsForQualityPreset(const QString &preset) const {
@@ -795,7 +813,7 @@ void WallpaperManager::setVolume(const QString &screenName, int volume) {
     }
     if (m_config.screens.contains(screenName)) {
         m_config.screens[screenName].volume = volume;
-        saveConfig();
+        saveConfigSoon();
     }
 }
 
@@ -822,7 +840,7 @@ void WallpaperManager::setFpsLimit(const QString &screenName, int fps) {
     }
     if (m_config.screens.contains(screenName)) {
         m_config.screens[screenName].fpsLimit = fps;
-        saveConfig();
+        saveConfigSoon();
     }
 }
 
@@ -838,7 +856,7 @@ void WallpaperManager::setPlaybackSpeed(const QString &screenName, double speed)
     }
     if (m_config.screens.contains(screenName)) {
         m_config.screens[screenName].playbackSpeed = speed;
-        saveConfig();
+        saveConfigSoon();
     }
 }
 
@@ -875,7 +893,7 @@ void WallpaperManager::applyCustomProperties(const QString &screenName,
                                              const QString &itemKey,
                                              const QJsonObject &props) {
     m_config.wallpaperProperties.insert(itemKey, props);
-    saveConfig();
+    saveConfigSoon();
 
     for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it) {
         if (!it->backend) continue;
