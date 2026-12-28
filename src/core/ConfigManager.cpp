@@ -1,20 +1,173 @@
 #include "ConfigManager.h"
 
 #include <QCoreApplication>
+#include <QDateTime>
+#include <QDebug>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QJsonParseError>
+#include <QRandomGenerator>
 #include <QStandardPaths>
 #include <QTextStream>
 
+#include <cerrno>
+#include <cstdio>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+
 namespace wayloom {
+
+namespace {
+constexpr qint64 kMaxConfigBytes = 16 * 1024 * 1024; // 16 MiB safety bound
+
+bool fsyncFd(int fd) {
+    while (::fsync(fd) != 0) {
+        if (errno == EINTR) {
+            continue;
+        }
+        // Pseudo-filesystems that don't support fsync return EINVAL/EROFS; real disk errors fail.
+        if (errno == EINVAL || errno == EROFS) {
+            return true;
+        }
+        return false;
+    }
+    return true;
+}
+
+void fsyncParentDirectory(const QString &dirPath) {
+    const QByteArray dirNative = QFile::encodeName(dirPath);
+    const int dirFd = ::open(dirNative.constData(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+    if (dirFd >= 0) {
+        (void)fsyncFd(dirFd);
+        ::close(dirFd);
+    }
+}
+
+bool writeAll(int fd, const QByteArray &data) {
+    const char *ptr = data.constData();
+    qint64 remaining = data.size();
+    while (remaining > 0) {
+        const ssize_t n = ::write(fd, ptr, static_cast<size_t>(remaining));
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        ptr += n;
+        remaining -= n;
+    }
+    return true;
+}
+
+// Crash- and power-loss-safe atomic file writer:
+// 1. Creates a sibling temp file with O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC directly at target mode
+// 2. Writes full payload handling EINTR/short writes
+// 3. fsync()s file data+metadata to storage before close()
+// 4. Atomically swaps via rename(2)
+// 5. fsync()s parent directory so the rename entry is durable across power cuts
+bool atomicWriteFile(const QString &targetPath, const QByteArray &data, mode_t mode) {
+    const QFileInfo fi(targetPath);
+    const QString dirPath = fi.absolutePath();
+    if (!QDir().mkpath(dirPath)) {
+        return false;
+    }
+
+    const QByteArray targetNative = QFile::encodeName(targetPath);
+    const qint64 pid = QCoreApplication::applicationPid();
+
+    int fd = -1;
+    QByteArray tmpNative;
+    for (int attempt = 0; attempt < 32; ++attempt) {
+        const quint64 randVal = QRandomGenerator::global()->generate64();
+        const QString tmpPath = QStringLiteral("%1.tmp.%2.%3")
+                                    .arg(targetPath)
+                                    .arg(pid)
+                                    .arg(randVal, 16, 16, QLatin1Char('0'));
+        tmpNative = QFile::encodeName(tmpPath);
+        fd = ::open(tmpNative.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, mode);
+        if (fd >= 0) {
+            break;
+        }
+        if (errno != EEXIST) {
+            return false;
+        }
+    }
+    if (fd < 0) {
+        return false;
+    }
+
+    // Ensure exact permissions regardless of process umask
+    (void)::fchmod(fd, mode);
+
+    const bool wroteOk = writeAll(fd, data);
+    const bool syncedOk = wroteOk && fsyncFd(fd);
+    const bool closedOk = (::close(fd) == 0);
+    if (!wroteOk || !syncedOk || !closedOk) {
+        ::unlink(tmpNative.constData());
+        return false;
+    }
+
+    if (::rename(tmpNative.constData(), targetNative.constData()) != 0) {
+        ::unlink(tmpNative.constData());
+        return false;
+    }
+
+    fsyncParentDirectory(dirPath);
+    return true;
+}
+
+bool readValidJsonObject(const QString &path, QJsonObject &outObj, QByteArray *rawOut = nullptr) {
+    QFile file(path);
+    if (!file.exists() || !file.open(QIODevice::ReadOnly)) {
+        return false;
+    }
+    if (file.size() <= 0 || file.size() > kMaxConfigBytes) {
+        return false;
+    }
+    const QByteArray raw = file.read(kMaxConfigBytes + 1);
+    if (raw.isEmpty() || raw.size() > kMaxConfigBytes) {
+        return false;
+    }
+    QJsonParseError err;
+    const QJsonDocument doc = QJsonDocument::fromJson(raw, &err);
+    if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+        return false;
+    }
+    outObj = doc.object();
+    if (rawOut) {
+        *rawOut = raw;
+    }
+    return true;
+}
+
+void cleanupStaleTempFiles(const QString &dirPath) {
+    QDir dir(dirPath);
+    const QFileInfoList entries = dir.entryInfoList(
+        {QStringLiteral("config.json.tmp.*"), QStringLiteral("config.json.bak.tmp.*")},
+        QDir::Files | QDir::NoSymLinks);
+    const QDateTime cutoff = QDateTime::currentDateTimeUtc().addSecs(-60);
+    for (const QFileInfo &fi : entries) {
+        if (fi.lastModified().toUTC() < cutoff) {
+            QFile::remove(fi.absoluteFilePath());
+        }
+    }
+}
+} // namespace
 
 QString ConfigManager::configFilePath() {
     const QString cfgDir = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation)
                            + QStringLiteral("/wayloom");
     QDir().mkpath(cfgDir);
+    (void)::chmod(QFile::encodeName(cfgDir).constData(), 0700);
     return cfgDir + QStringLiteral("/config.json");
 }
 
@@ -28,47 +181,63 @@ void ConfigManager::syncAutostartDesktopFile(bool enabled) {
     }
 
     QDir().mkpath(autostartDir);
-    QFile f(desktopPath);
-    if (f.open(QIODevice::WriteOnly | QIODevice::Truncate | QIODevice::Text)) {
-        // When running as an AppImage, point autostart to the persistent .AppImage path
-        QString safeExec = qEnvironmentVariable("APPIMAGE");
-        if (safeExec.isEmpty()) {
-            safeExec = QCoreApplication::applicationFilePath();
-        }
-        safeExec.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
-        safeExec.replace(QLatin1Char('"'), QStringLiteral("\\\""));
-        safeExec.replace(QLatin1Char('$'), QStringLiteral("\\$"));
-        safeExec.replace(QLatin1Char('`'), QStringLiteral("\\`"));
-        safeExec.replace(QLatin1Char('%'), QStringLiteral("%%"));
-        QTextStream ts(&f);
-        ts << "[Desktop Entry]\n"
-           << "Type=Application\n"
-           << "Name=Wayloom\n"
-           << "Comment=Hybrid Wayland Wallpaper Player\n"
-           << "Exec=\"" << safeExec << "\" --restore --minimized\n"
-           << "Icon=wayloom\n"
-           << "Terminal=false\n"
-           << "Categories=Utility;Graphics;\n"
-           << "X-KDE-autostart-phase=2\n"
-           << "X-KDE-StartupNotify=false\n"
-           << "X-GNOME-Autostart-enabled=true\n"
-           << "X-GNOME-Autostart-Delay=3\n";
+    // When running as an AppImage, point autostart to the persistent .AppImage path
+    QString safeExec = qEnvironmentVariable("APPIMAGE");
+    if (safeExec.isEmpty()) {
+        safeExec = QCoreApplication::applicationFilePath();
     }
+    safeExec.replace(QLatin1Char('\\'), QStringLiteral("\\\\"));
+    safeExec.replace(QLatin1Char('"'), QStringLiteral("\\\""));
+    safeExec.replace(QLatin1Char('$'), QStringLiteral("\\$"));
+    safeExec.replace(QLatin1Char('`'), QStringLiteral("\\`"));
+    safeExec.replace(QLatin1Char('%'), QStringLiteral("%%"));
+
+    QString content;
+    QTextStream ts(&content);
+    ts << "[Desktop Entry]\n"
+       << "Type=Application\n"
+       << "Name=Wayloom\n"
+       << "Comment=Hybrid Wayland Wallpaper Player\n"
+       << "Exec=\"" << safeExec << "\" --restore --minimized\n"
+       << "Icon=wayloom\n"
+       << "Terminal=false\n"
+       << "Categories=Utility;Graphics;\n"
+       << "X-KDE-autostart-phase=2\n"
+       << "X-KDE-StartupNotify=false\n"
+       << "X-GNOME-Autostart-enabled=true\n"
+       << "X-GNOME-Autostart-Delay=3\n";
+    atomicWriteFile(desktopPath, content.toUtf8(), 0644);
 }
 
 AppConfig ConfigManager::load() {
     AppConfig cfg;
-    QFile file(configFilePath());
-    if (!file.open(QIODevice::ReadOnly)) {
-        return cfg;
+    const QString cfgPath = configFilePath();
+    const QString bakPath = cfgPath + QStringLiteral(".bak");
+    cleanupStaleTempFiles(QFileInfo(cfgPath).absolutePath());
+
+    QJsonObject root;
+    if (!readValidJsonObject(cfgPath, root)) {
+        const bool primaryExisted = QFileInfo::exists(cfgPath);
+        if (primaryExisted) {
+            qWarning() << "[ConfigManager] Primary config.json is empty or corrupted; attempting backup recovery.";
+            QFile broken(cfgPath);
+            if (broken.open(QIODevice::ReadOnly)) {
+                const QByteArray brokenBytes = broken.read(kMaxConfigBytes);
+                if (!brokenBytes.isEmpty()) {
+                    atomicWriteFile(cfgPath + QStringLiteral(".corrupt"), brokenBytes, 0600);
+                }
+            }
+        }
+
+        QByteArray bakRaw;
+        if (readValidJsonObject(bakPath, root, &bakRaw)) {
+            qWarning() << "[ConfigManager] Recovered configuration cleanly from" << bakPath;
+            atomicWriteFile(cfgPath, bakRaw, 0600);
+        } else {
+            return cfg;
+        }
     }
 
-    const QJsonDocument doc = QJsonDocument::fromJson(file.readAll());
-    if (!doc.isObject()) {
-        return cfg;
-    }
-
-    const QJsonObject root = doc.object();
     cfg.displayMode = displayModeFromString(root.value(QStringLiteral("displayMode")).toString());
     cfg.playlistSyncAllScreens = root.value(QStringLiteral("playlistSyncAllScreens")).toBool(false);
     cfg.cardSizeMode = qBound(0, root.value(QStringLiteral("cardSizeMode")).toInt(1), 2);
@@ -356,12 +525,34 @@ bool ConfigManager::save(const AppConfig &config) {
     }
     root.insert(QStringLiteral("hotkeys"), hotkeysArr);
 
-    QFile file(configFilePath());
-    if (!file.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
+    const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    if (payload.isEmpty()) {
         return false;
     }
-    file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner);
-    file.write(QJsonDocument(root).toJson(QJsonDocument::Indented));
+
+    const QString cfgPath = configFilePath();
+    const QString bakPath = cfgPath + QStringLiteral(".bak");
+
+    // Preserve the last known-good config.json into config.json.bak atomically before replacing
+    QJsonObject prevObj;
+    QByteArray prevRaw;
+    const bool hadValidPrimary = readValidJsonObject(cfgPath, prevObj, &prevRaw);
+    if (hadValidPrimary) {
+        QJsonObject bakObj;
+        QByteArray bakRaw;
+        if (!readValidJsonObject(bakPath, bakObj, &bakRaw) || bakRaw != prevRaw) {
+            atomicWriteFile(bakPath, prevRaw, 0600);
+        }
+    }
+
+    if (!atomicWriteFile(cfgPath, payload, 0600)) {
+        return false;
+    }
+
+    // On first-ever save (when no backup existed yet), also seed config.json.bak so recovery is immediate
+    if (!hadValidPrimary && !QFileInfo::exists(bakPath)) {
+        atomicWriteFile(bakPath, payload, 0600);
+    }
     return true;
 }
 
