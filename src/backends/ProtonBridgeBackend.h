@@ -76,6 +76,8 @@ public:
     QString backendName() const override { return QStringLiteral("Proton Bridge (GPU PipeWire)"); }
     QWidget *widget() override { return m_canvas; }
     QString activeProtonName() const { return m_activeRuntime.name; }
+    quint32 activePipeWireNodeId() const { return m_pipewireNodeId; }
+    QString activeDisplay() const { return m_activeDisplay; }
 
     bool start(const WallpaperItem &item, const QSize &targetSize) override;
     void stop() override;
@@ -113,6 +115,7 @@ public:
     static bool syncIsolatedWeConfig(const QString &steamWeDir,
                                      const QString &runtimeDir,
                                      int fpsLimit);
+    static quint32 findGamescopePipeWireNodeForPid(qint64 bridgePid);
 
 Q_SIGNALS:
     void frameCaptured(int width, int height, double nonBlackPercent);
@@ -139,7 +142,6 @@ private:
     QSet<QString> listCrashDumps(const QString &weDir) const;
     QString findNewCrashDump() const;
     ProtonRuntime selectProtonRuntime() const;
-    QSet<QString> listX11Displays() const;
     quint32 queryGamescopePipeWireNode() const;
     void attachPipeWireNode(quint32 nodeId);
     void appendLog(const QString &text, bool parseStream = true);
@@ -190,7 +192,6 @@ private:
     bool m_disableWineDmo = false;
     int m_fallbackStage = 0;
 
-    QSet<QString> m_displaysBeforeLaunch;
     QString m_displayHandshakeFile;
     QString m_cmdQueueFile;
     QString m_propsTempFile;

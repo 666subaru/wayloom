@@ -5,6 +5,7 @@
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
@@ -1300,21 +1301,48 @@ QString ProtonBridgeBackend::findNewCrashDump() const {
     return {};
 }
 
-QSet<QString> ProtonBridgeBackend::listX11Displays() const {
-    QSet<QString> displays;
-    QDir xDir(QStringLiteral("/tmp/.X11-unix"));
-    const QStringList entries = xDir.entryList(QDir::System | QDir::Files | QDir::NoDotAndDotDot);
-    for (const QString &e : entries) {
-        if (e.startsWith(QLatin1Char('X'))) {
-            displays.insert(QStringLiteral(":") + e.mid(1));
-        }
-    }
-    return displays;
-}
-
 namespace {
 QMutex g_claimedPwNodesMutex;
 QSet<quint32> g_claimedPwNodes;
+
+bool pidBelongsToBridge(pid_t pid, qint64 bridgePid) {
+    if (pid <= 1 || bridgePid <= 1) {
+        return false;
+    }
+    if (static_cast<qint64>(pid) == bridgePid) {
+        return true;
+    }
+    const pid_t pgid = ::getpgid(pid);
+    if (pgid > 1 && static_cast<qint64>(pgid) == bridgePid) {
+        return true;
+    }
+    pid_t cur = pid;
+    for (int hop = 0; hop < 8 && cur > 1; ++hop) {
+        QFile statFile(QStringLiteral("/proc/%1/stat").arg(cur));
+        if (!statFile.open(QIODevice::ReadOnly)) {
+            break;
+        }
+        const QByteArray raw = statFile.readAll();
+        const int closeParen = raw.lastIndexOf(')');
+        if (closeParen < 0 || closeParen + 2 >= raw.size()) {
+            break;
+        }
+        const QList<QByteArray> fields = raw.mid(closeParen + 2).split(' ');
+        if (fields.size() < 2) {
+            break;
+        }
+        bool ok = false;
+        const pid_t ppid = static_cast<pid_t>(fields[1].toLongLong(&ok));
+        if (!ok || ppid <= 1 || ppid == cur) {
+            break;
+        }
+        if (static_cast<qint64>(ppid) == bridgePid) {
+            return true;
+        }
+        cur = ppid;
+    }
+    return false;
+}
 } // namespace
 
 void ProtonBridgeBackend::attachPipeWireNode(quint32 nodeId) {
@@ -1323,6 +1351,11 @@ void ProtonBridgeBackend::attachPipeWireNode(quint32 nodeId) {
     }
     {
         QMutexLocker lock(&g_claimedPwNodesMutex);
+        if (g_claimedPwNodes.contains(nodeId)) {
+            appendLog(QStringLiteral("[Wayloom][%1] Ignoring already-claimed PipeWire node ID %2\n")
+                          .arg(m_screenName).arg(nodeId), false);
+            return;
+        }
         g_claimedPwNodes.insert(nodeId);
     }
     m_pipewireNodeId = nodeId;
@@ -1330,16 +1363,29 @@ void ProtonBridgeBackend::attachPipeWireNode(quint32 nodeId) {
                   .arg(m_screenName).arg(nodeId), false);
     if (m_pwCapturer.startNode(nodeId)) {
         m_displayPollTimer->stop();
+        if (m_captureTimer->isActive()) {
+            m_captureTimer->stop();
+        }
+        if (m_x11Capturer.isConnected()) {
+            m_x11Capturer.disconnect();
+        }
         if (!m_preserveCanvasOnRestart) {
             m_canvas->setOverlayMessage(
                 QStringLiteral("PipeWire akışı bağlandı (node %1) — Wallpaper Engine kareleri bekleniyor...").arg(nodeId));
         }
         Q_EMIT statusMessage(QStringLiteral("[%1] Proton Köprüsü PipeWire akışına bağlandı (node %2)")
                                  .arg(m_screenName).arg(nodeId));
+    } else {
+        QMutexLocker lock(&g_claimedPwNodesMutex);
+        g_claimedPwNodes.remove(nodeId);
+        m_pipewireNodeId = 0;
     }
 }
 
-quint32 ProtonBridgeBackend::queryGamescopePipeWireNode() const {
+quint32 ProtonBridgeBackend::findGamescopePipeWireNodeForPid(qint64 bridgePid) {
+    if (bridgePid <= 1) {
+        return 0;
+    }
     const QString pwDump = QStandardPaths::findExecutable(QStringLiteral("pw-dump"));
     if (pwDump.isEmpty()) {
         return 0;
@@ -1355,13 +1401,38 @@ quint32 ProtonBridgeBackend::queryGamescopePipeWireNode() const {
     if (!doc.isArray()) {
         return 0;
     }
+    const QJsonArray objs = doc.array();
+
+    // Map PipeWire Client ID -> kernel-verified client PID (pipewire.sec.pid / application.process.id)
+    // so we NEVER attach to an external game running under another gamescope instance.
+    QHash<int, pid_t> clientIdToPid;
+    for (const QJsonValue &val : objs) {
+        const QJsonObject obj = val.toObject();
+        if (obj.value(QStringLiteral("type")).toString() != QLatin1String("PipeWire:Interface:Client")) {
+            continue;
+        }
+        const int clientId = obj.value(QStringLiteral("id")).toInt(0);
+        if (clientId <= 0) {
+            continue;
+        }
+        const QJsonObject props = obj.value(QStringLiteral("info")).toObject()
+                                      .value(QStringLiteral("props")).toObject();
+        qint64 cpid = props.value(QStringLiteral("pipewire.sec.pid")).toVariant().toLongLong();
+        if (cpid <= 1) {
+            cpid = props.value(QStringLiteral("application.process.id")).toVariant().toLongLong();
+        }
+        if (cpid > 1) {
+            clientIdToPid.insert(clientId, static_cast<pid_t>(cpid));
+        }
+    }
+
     QSet<quint32> claimedCopy;
     {
         QMutexLocker lock(&g_claimedPwNodesMutex);
         claimedCopy = g_claimedPwNodes;
     }
     quint32 bestId = 0;
-    for (const QJsonValue &val : doc.array()) {
+    for (const QJsonValue &val : objs) {
         const QJsonObject obj = val.toObject();
         if (obj.value(QStringLiteral("type")).toString() != QLatin1String("PipeWire:Interface:Node")) {
             continue;
@@ -1377,14 +1448,32 @@ quint32 ProtonBridgeBackend::queryGamescopePipeWireNode() const {
         const bool isGamescope = nodeName.contains(QStringLiteral("gamescope"), Qt::CaseInsensitive) ||
                                  appName.contains(QStringLiteral("gamescope"), Qt::CaseInsensitive) ||
                                  mediaName.contains(QStringLiteral("gamescope"), Qt::CaseInsensitive);
-        if (isVideo && isGamescope) {
-            const quint32 id = static_cast<quint32>(obj.value(QStringLiteral("id")).toInt(0));
-            if (id > bestId && !claimedCopy.contains(id)) {
-                bestId = id;
-            }
+        if (!isVideo || !isGamescope) {
+            continue;
+        }
+
+        qint64 ownerPid = props.value(QStringLiteral("application.process.id")).toVariant().toLongLong();
+        if (ownerPid <= 1) {
+            const int clientId = props.value(QStringLiteral("client.id")).toVariant().toInt();
+            ownerPid = static_cast<qint64>(clientIdToPid.value(clientId, 0));
+        }
+        if (ownerPid <= 1 || !pidBelongsToBridge(static_cast<pid_t>(ownerPid), bridgePid)) {
+            continue;
+        }
+
+        const quint32 id = static_cast<quint32>(obj.value(QStringLiteral("id")).toInt(0));
+        if (id > bestId && !claimedCopy.contains(id)) {
+            bestId = id;
         }
     }
     return bestId;
+}
+
+quint32 ProtonBridgeBackend::queryGamescopePipeWireNode() const {
+    if (!m_bridgeProcess || m_bridgeProcess->state() == QProcess::NotRunning) {
+        return 0;
+    }
+    return findGamescopePipeWireNodeForPid(m_bridgeProcess->processId());
 }
 
 void ProtonBridgeBackend::appendLog(const QString &text, bool parseStream) {
@@ -1401,7 +1490,8 @@ void ProtonBridgeBackend::appendLog(const QString &text, bool parseStream) {
         return;
     }
 
-    static const QRegularExpression pwNodeRe(QStringLiteral(R"(node ID:\s*(\d+))"));
+    static const QRegularExpression pwNodeRe(QStringLiteral(R"(pipewire:.*node ID:\s*(\d+))"),
+                                           QRegularExpression::CaseInsensitiveOption);
     static const QRegularExpression xwDispRe(QStringLiteral(R"(Starting Xwayland on\s+(:\d+))"));
     static const QRegularExpression wlDispRe(QStringLiteral(R"(wayland display '(gamescope-\d+)')"));
 
@@ -1757,7 +1847,6 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile, bool pre
     const bool canUseGamescope = m_useHeadlessGamescope && !m_env.gamescopePath.isEmpty();
 
     if (canUseGamescope) {
-        m_displaysBeforeLaunch = listX11Displays();
         QStringList gsArgs;
         gsArgs << QStringLiteral("--backend") << QStringLiteral("headless")
                << QStringLiteral("-W") << QString::number(m_targetSize.width())
@@ -2004,6 +2093,9 @@ void ProtonBridgeBackend::onDetectDisplayTick() {
     }
 
     if (usingGamescope && m_activeDisplay.isEmpty()) {
+        // Only trust our own bridge's stdout ("Starting Xwayland on :N") or our own
+        // per-screen handshake file written by our child shellScript — never scan
+        // /tmp/.X11-unix, which can belong to an external gamescope game.
         QFile f(m_displayHandshakeFile);
         if (f.open(QIODevice::ReadOnly | QIODevice::Text)) {
             const QString d = QString::fromUtf8(f.readAll()).trimmed();
@@ -2011,18 +2103,12 @@ void ProtonBridgeBackend::onDetectDisplayTick() {
                 m_activeDisplay = d;
             }
         }
-        if (m_activeDisplay.isEmpty()) {
-            const QSet<QString> current = listX11Displays();
-            for (const QString &d : current) {
-                if (!m_displaysBeforeLaunch.contains(d)) {
-                    m_activeDisplay = d;
-                    break;
-                }
-            }
-        }
     }
 
-    if (!m_activeDisplay.isEmpty()) {
+    // In headless gamescope mode, wait briefly for our own PipeWire node before falling
+    // back to X11 capture on our verified Xwayland display.
+    const bool allowX11Now = !usingGamescope || m_pollAttempts >= 10;
+    if (allowX11Now && !m_activeDisplay.isEmpty()) {
         if (!m_x11Capturer.isConnected()) {
             m_x11Capturer.connectToDisplay(m_activeDisplay);
         }
