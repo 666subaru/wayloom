@@ -9,7 +9,16 @@ namespace wayloom {
 NativeSceneBackend::NativeSceneBackend(const QString &binaryPath, const QString &screenName, QObject *parent)
     : WallpaperBackend(parent)
     , m_binaryPath(binaryPath)
-    , m_screenName(screenName) {}
+    , m_screenName(screenName)
+    , m_fpsApplyTimer(new QTimer(this)) {
+    m_fpsApplyTimer->setSingleShot(true);
+    m_fpsApplyTimer->setInterval(400);
+    connect(m_fpsApplyTimer, &QTimer::timeout, this, [this]() {
+        if (m_process && m_currentItem.isValid() && m_fpsLimit != m_appliedFpsLimit) {
+            relaunch();
+        }
+    });
+}
 
 NativeSceneBackend::~NativeSceneBackend() {
     stop();
@@ -37,6 +46,7 @@ void NativeSceneBackend::relaunch() {
     m_process->setProcessEnvironment(cleanHostEnvironment());
     m_process->setProcessChannelMode(QProcess::MergedChannels);
 
+    m_appliedFpsLimit = m_fpsLimit;
     QStringList args;
     args << QStringLiteral("--screen-root") << m_screenName
          << QStringLiteral("--fps") << QString::number(m_fpsLimit);
@@ -64,6 +74,9 @@ void NativeSceneBackend::relaunch() {
 }
 
 void NativeSceneBackend::stop() {
+    if (m_fpsApplyTimer) {
+        m_fpsApplyTimer->stop();
+    }
     if (m_process) {
         if (m_process->state() != QProcess::NotRunning) {
             m_process->terminate();
@@ -96,7 +109,18 @@ void NativeSceneBackend::setScaleMode(ScaleMode mode) {
 }
 
 void NativeSceneBackend::setFpsLimit(int fps) {
-    m_fpsLimit = qBound(10, fps, 144);
+    const int clamped = qBound(10, fps, 240);
+    if (m_fpsLimit == clamped) {
+        return;
+    }
+    m_fpsLimit = clamped;
+    if (m_process && m_currentItem.isValid()) {
+        if (m_fpsLimit != m_appliedFpsLimit) {
+            m_fpsApplyTimer->start();
+        } else {
+            m_fpsApplyTimer->stop();
+        }
+    }
 }
 
 } // namespace wayloom

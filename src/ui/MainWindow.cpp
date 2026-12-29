@@ -822,7 +822,7 @@ void MainWindow::setupUi() {
     m_backendCombo->addItem(L("engine.native_scene"), static_cast<int>(BackendMode::NativeScene));
 
     m_fpsSpin = new QSpinBox(detailInner);
-    m_fpsSpin->setRange(15, qMax(144, m_manager->hardware().primaryRefreshHz));
+    m_fpsSpin->setRange(10, qBound(144, m_manager->hardware().primaryRefreshHz, 240));
     m_fpsSpin->setValue(m_manager->hardware().recommendedFps);
     m_fpsSpin->setSuffix(QStringLiteral(" FPS"));
     connect(m_fpsSpin, QOverload<int>::of(&QSpinBox::valueChanged), this, [this](int fps) {
@@ -1295,7 +1295,7 @@ void MainWindow::populateScreens() {
         if (sIdx >= 0) m_scaleCombo->setCurrentIndex(sIdx);
         int bIdx = m_backendCombo->findData(static_cast<int>(sc.backendMode));
         if (bIdx >= 0) m_backendCombo->setCurrentIndex(bIdx);
-        m_fpsSpin->setValue(qBound(15, sc.fpsLimit, m_fpsSpin->maximum()));
+        m_fpsSpin->setValue(qBound(m_fpsSpin->minimum(), sc.fpsLimit, m_fpsSpin->maximum()));
         const int sp = qBound(25, qRound(sc.playbackSpeed * 100.0), 200);
         m_speedSlider->setValue(sp);
         m_speedValueLbl->setText(QString::number(sp) + QLatin1Char('%'));
@@ -2319,7 +2319,7 @@ void MainWindow::onOpenSettings() {
     const QString scrName = m_screenCombo->currentData().toString();
     if (m_manager->config().screens.contains(scrName)) {
         const QSignalBlocker blk(m_fpsSpin);
-        m_fpsSpin->setValue(qBound(15, m_manager->config().screens.value(scrName).fpsLimit, m_fpsSpin->maximum()));
+        m_fpsSpin->setValue(qBound(m_fpsSpin->minimum(), m_manager->config().screens.value(scrName).fpsLimit, m_fpsSpin->maximum()));
     }
     m_manager->reapplyPowerPolicy();
 }

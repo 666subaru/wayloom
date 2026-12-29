@@ -4,6 +4,7 @@
 
 #include <QLabel>
 #include <QProcess>
+#include <QTimer>
 
 namespace wayloom {
 
@@ -32,9 +33,11 @@ private:
     QString m_screenName;
     WallpaperItem m_currentItem;
     QProcess *m_process = nullptr;
+    QTimer *m_fpsApplyTimer = nullptr;
     int m_volume = 0;
     bool m_muted = true;
     int m_fpsLimit = 60;
+    int m_appliedFpsLimit = 0;
     ScaleMode m_scaleMode = ScaleMode::Fill;
 };
 

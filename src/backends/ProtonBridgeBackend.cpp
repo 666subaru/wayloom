@@ -909,6 +909,87 @@ QString ProtonBridgeBackend::prepareIsolatedRuntimeDir(const QString &steamWeExe
     return stagedExe;
 }
 
+bool ProtonBridgeBackend::syncIsolatedWeConfig(const QString &steamWeDir,
+                                               const QString &runtimeDir,
+                                               int fpsLimit) {
+    if (runtimeDir.isEmpty()) {
+        return false;
+    }
+    const int clampedFps = qBound(10, fpsLimit, 240);
+    const QString isolatedCfgPath = runtimeDir + QStringLiteral("/config.json");
+
+    auto loadJsonObject = [](const QString &path, QJsonObject &out) -> bool {
+        QFile f(path);
+        if (!f.open(QIODevice::ReadOnly)) {
+            return false;
+        }
+        const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+        if (!doc.isObject()) {
+            return false;
+        }
+        out = doc.object();
+        return true;
+    };
+
+    QJsonObject root;
+    struct stat cfgSt {};
+    const bool hasRegularIsolated =
+        (::lstat(isolatedCfgPath.toUtf8().constData(), &cfgSt) == 0 && S_ISREG(cfgSt.st_mode));
+    if (!hasRegularIsolated || !loadJsonObject(isolatedCfgPath, root)) {
+        if (!steamWeDir.isEmpty()) {
+            loadJsonObject(steamWeDir + QStringLiteral("/config.json"), root);
+        }
+    }
+
+    // Collect every Windows user profile key that Wallpaper Engine might look up via GetUserName():
+    // Proton/umu-run defaults to "steamuser"; custom Wine runners may use $USER; also preserve any
+    // existing user blocks carried over from Steam's read-only config.json.
+    QSet<QString> userKeys;
+    userKeys.insert(QStringLiteral("steamuser"));
+    const QString hostUser = qEnvironmentVariable("USER").trimmed();
+    if (!hostUser.isEmpty() && !hostUser.startsWith(QLatin1Char('?'))) {
+        userKeys.insert(hostUser);
+    }
+    for (auto it = root.constBegin(); it != root.constEnd(); ++it) {
+        if (!it.key().startsWith(QLatin1Char('?')) && it.value().isObject()) {
+            const QJsonObject cand = it.value().toObject();
+            if (cand.contains(QStringLiteral("general"))) {
+                userKeys.insert(it.key());
+            }
+        }
+    }
+
+    for (const QString &uk : userKeys) {
+        QJsonObject profile = root.value(uk).toObject();
+        QJsonObject general = profile.value(QStringLiteral("general")).toObject();
+        QJsonObject user = general.value(QStringLiteral("user")).toObject();
+        const bool isFreshUser = user.isEmpty();
+
+        user.insert(QStringLiteral("fps"), clampedFps);
+        user.insert(QStringLiteral("highprecisiontimer"), true);
+        user.insert(QStringLiteral("safemode"), false);
+        if (isFreshUser) {
+            user.insert(QStringLiteral("msaa"), QStringLiteral("none"));
+            user.insert(QStringLiteral("postprocessing"), QStringLiteral("enabled"));
+            user.insert(QStringLiteral("preset"), QStringLiteral("high"));
+            user.insert(QStringLiteral("resolution"), QStringLiteral("full"));
+            user.insert(QStringLiteral("volumetrics"), QStringLiteral("high"));
+            user.insert(QStringLiteral("videoframework"), QStringLiteral("mfEngine"));
+            user.insert(QStringLiteral("videohardwareacceleration"), true);
+        }
+
+        general.insert(QStringLiteral("user"), user);
+        profile.insert(QStringLiteral("general"), general);
+        if (!profile.contains(QStringLiteral("version"))) {
+            profile.insert(QStringLiteral("version"), 5);
+        }
+        root.insert(uk, profile);
+    }
+
+    const QByteArray payload = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    return writeRegularFileAtomic(isolatedCfgPath, payload);
+}
+
 void ProtonBridgeBackend::cleanupIsolatedPrefix(const EnvironmentStatus &env,
                                                 const QString &preferredProton,
                                                 const QString &targetCompatDir) {
@@ -1033,6 +1114,7 @@ ProtonBridgeBackend::ProtonBridgeBackend(const EnvironmentStatus &env,
     , m_crashWatchTimer(new QTimer(this))
     , m_freezeTimer(new QTimer(this))
     , m_audioGuardTimer(new QTimer(this))
+    , m_fpsApplyTimer(new QTimer(this))
     , m_propsFlushTimer(new QTimer(this)) {
     qRegisterMetaType<wayloom::CapturedFrame>("wayloom::CapturedFrame");
 
@@ -1055,6 +1137,9 @@ ProtonBridgeBackend::ProtonBridgeBackend(const EnvironmentStatus &env,
     connect(m_freezeTimer, &QTimer::timeout, this, &ProtonBridgeBackend::onFreezeTimer);
     m_audioGuardTimer->setInterval(1500);
     connect(m_audioGuardTimer, &QTimer::timeout, this, &ProtonBridgeBackend::onAudioGuardTick);
+    m_fpsApplyTimer->setSingleShot(true);
+    m_fpsApplyTimer->setInterval(600);
+    connect(m_fpsApplyTimer, &QTimer::timeout, this, &ProtonBridgeBackend::onFpsApplyTimer);
     m_propsFlushTimer->setSingleShot(true);
     m_propsFlushTimer->setInterval(140);
     connect(m_propsFlushTimer, &QTimer::timeout, this, &ProtonBridgeBackend::flushPendingProperties);
@@ -1161,8 +1246,10 @@ void ProtonBridgeBackend::attachPipeWireNode(quint32 nodeId) {
                   .arg(m_screenName).arg(nodeId), false);
     if (m_pwCapturer.startNode(nodeId)) {
         m_displayPollTimer->stop();
-        m_canvas->setOverlayMessage(
-            QStringLiteral("PipeWire akışı bağlandı (node %1) — Wallpaper Engine kareleri bekleniyor...").arg(nodeId));
+        if (!m_preserveCanvasOnRestart) {
+            m_canvas->setOverlayMessage(
+                QStringLiteral("PipeWire akışı bağlandı (node %1) — Wallpaper Engine kareleri bekleniyor...").arg(nodeId));
+        }
         Q_EMIT statusMessage(QStringLiteral("[%1] Proton Köprüsü PipeWire akışına bağlandı (node %2)")
                                  .arg(m_screenName).arg(nodeId));
     }
@@ -1339,9 +1426,12 @@ bool ProtonBridgeBackend::start(const WallpaperItem &item, const QSize &targetSi
     return launchWithCurrentStrategy(false);
 }
 
-bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
+bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile, bool preserveCanvasFrame) {
     stopBridgeRuntimeOnly();
     m_stopping = false;
+    m_preserveCanvasOnRestart = preserveCanvasFrame;
+    m_fpsDeferredWhilePaused = false;
+    m_appliedFpsLimit = m_fpsLimit;
 
     const ProtonRuntime rt = selectProtonRuntime();
     if (m_env.wallpaperEngineExe.isEmpty() || rt.protonScript.isEmpty()) {
@@ -1364,6 +1454,7 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
     const QString stagedWeExe = prepareIsolatedRuntimeDir(
         m_env.wallpaperEngineExe, compatDir, &resolvedWeVersion, &usedDistributionOverlay);
     const QString weDir = QFileInfo(stagedWeExe).absolutePath();
+    const bool fpsConfigSynced = (weDir != steamWeDir) && syncIsolatedWeConfig(steamWeDir, weDir, m_fpsLimit);
     m_activeWeDir = weDir;
     m_activeWeExe = stagedWeExe;
     m_mdmpSnapshot = listCrashDumps(weDir);
@@ -1391,6 +1482,8 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
                << ", SLR=" << (rt.requiresSlr ? "yes" : "no") << ")\n";
             ts << "WE Engine : " << (resolvedWeVersion.isEmpty() ? QStringLiteral("unknown") : resolvedWeVersion)
                << (usedDistributionOverlay ? " (isolated distribution/ overlay)" : " (isolated runtime)") << "\n";
+            ts << "FPS Limit : " << m_fpsLimit << " FPS"
+               << (fpsConfigSynced ? " (isolated config.json + gamescope -r)" : " (gamescope -r)") << "\n";
             if (!m_forcedRuntimeScript.isEmpty()) {
                 ts << "Strategy  : Auto-selected compatible runtime for embedded video-texture scene\n";
             }
@@ -1422,8 +1515,10 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
         : m_currentItem.filePath;
     m_currentTargetFile = ProtonFinder::toWinePath(linuxTarget);
 
-    m_canvas->setOverlayMessage(QStringLiteral("Proton Köprüsü başlatılıyor: \"%1\"\n(%2 • İlk açılışta 10-20 sn sürebilir)")
-                                    .arg(m_currentItem.title, rt.name));
+    if (!preserveCanvasFrame) {
+        m_canvas->setOverlayMessage(QStringLiteral("Proton Köprüsü başlatılıyor: \"%1\"\n(%2 • İlk açılışta 10-20 sn sürebilir)")
+                                        .arg(m_currentItem.title, rt.name));
+    }
 
     QProcessEnvironment procEnv = cleanHostEnvironment();
     procEnv.insert(QStringLiteral("STEAM_COMPAT_CLIENT_INSTALL_PATH"), m_env.steamRoot);
@@ -1747,6 +1842,7 @@ void ProtonBridgeBackend::handleCapturedFrame(const CapturedFrame &frame) {
     if (isVisible) {
         ++m_visibleFrames;
         if (m_visibleFrames == 1) {
+            m_preserveCanvasOnRestart = false;
             m_frameWatchdogTimer->stop();
             appendLog(QStringLiteral("[Wayloom][%1] First visible Wallpaper Engine frame rendered! (%2x%3, non-black=%4%)")
                           .arg(m_screenName).arg(frame.width).arg(frame.height).arg(pct, 0, 'f', 1), false);
@@ -1831,7 +1927,7 @@ void ProtonBridgeBackend::onDetectDisplayTick() {
         if (m_x11Capturer.isConnected()) {
             if (m_x11Capturer.acquireTargetWindow(m_windowTitle, usingGamescope)) {
                 m_displayPollTimer->stop();
-                const int intervalMs = qMax(8, 1000 / qBound(10, m_fpsLimit, 120));
+                const int intervalMs = qMax(4, 1000 / qBound(10, m_fpsLimit, 240));
                 m_captureTimer->start(intervalMs);
                 Q_EMIT statusMessage(QStringLiteral("Proton Köprüsü X11 yakalama aktif (%1 • %2 FPS)")
                                          .arg(m_activeDisplay)
@@ -1949,6 +2045,7 @@ void ProtonBridgeBackend::stopBridgeRuntimeOnly() {
     m_crashWatchTimer->stop();
     m_freezeTimer->stop();
     m_audioGuardTimer->stop();
+    m_fpsApplyTimer->stop();
     m_propsFlushTimer->stop();
     if (m_audioDumpProc) {
         m_audioDumpProc->disconnect(this);
@@ -2275,6 +2372,10 @@ void ProtonBridgeBackend::setPaused(bool paused) {
                 m_propsDeferredWhileFrozen = false;
                 schedulePropertiesFlush();
             }
+            if (m_fpsDeferredWhilePaused && m_fpsLimit != m_appliedFpsLimit) {
+                m_fpsDeferredWhilePaused = false;
+                m_fpsApplyTimer->start();
+            }
         }
 
         // 3) Restore PipeWire audio mute state according to user's mute preference
@@ -2288,7 +2389,7 @@ void ProtonBridgeBackend::setPaused(bool paused) {
         });
 
         if (m_captureTimer && !m_captureTimer->isActive() && m_x11Capturer.isConnected()) {
-            m_captureTimer->start(qMax(8, 1000 / m_fpsLimit));
+            m_captureTimer->start(qMax(4, 1000 / m_fpsLimit));
         }
     }
 }
@@ -2319,10 +2420,39 @@ void ProtonBridgeBackend::setScaleMode(ScaleMode mode) {
     }
 }
 
+void ProtonBridgeBackend::onFpsApplyTimer() {
+    if (m_stopping || !m_bridgeProcess || m_fpsLimit == m_appliedFpsLimit) {
+        return;
+    }
+    if (m_paused) {
+        m_fpsDeferredWhilePaused = true;
+        return;
+    }
+    appendLog(QStringLiteral("[Wayloom][%1] Applying per-screen FPS limit: %2 -> %3 FPS")
+                  .arg(m_screenName).arg(m_appliedFpsLimit).arg(m_fpsLimit), false);
+    launchWithCurrentStrategy(true, true);
+}
+
 void ProtonBridgeBackend::setFpsLimit(int fps) {
-    m_fpsLimit = qBound(10, fps, 120);
+    const int clamped = qBound(10, fps, 240);
+    if (m_fpsLimit == clamped) {
+        return;
+    }
+    m_fpsLimit = clamped;
     if (m_captureTimer->isActive()) {
-        m_captureTimer->setInterval(qMax(8, 1000 / m_fpsLimit));
+        m_captureTimer->setInterval(qMax(4, 1000 / m_fpsLimit));
+    }
+    if (!m_bridgeProcess || m_stopping) {
+        return;
+    }
+    if (m_paused) {
+        m_fpsDeferredWhilePaused = true;
+        return;
+    }
+    if (m_fpsLimit != m_appliedFpsLimit) {
+        m_fpsApplyTimer->start();
+    } else {
+        m_fpsApplyTimer->stop();
     }
 }
 

@@ -110,6 +110,9 @@ public:
                                              const QString &compatDir,
                                              QString *resolvedVersionOut = nullptr,
                                              bool *usedDistributionOut = nullptr);
+    static bool syncIsolatedWeConfig(const QString &steamWeDir,
+                                     const QString &runtimeDir,
+                                     int fpsLimit);
 
 Q_SIGNALS:
     void frameCaptured(int width, int height, double nonBlackPercent);
@@ -124,10 +127,11 @@ private Q_SLOTS:
     void onCrashWatchTick();
     void onFreezeTimer();
     void onAudioGuardTick();
+    void onFpsApplyTimer();
     void flushPendingProperties();
 
 private:
-    bool launchWithCurrentStrategy(bool appendLogFile = false);
+    bool launchWithCurrentStrategy(bool appendLogFile = false, bool preserveCanvasFrame = false);
     void stopBridgeRuntimeOnly();
     QVector<qint64> findWallpaperProcessPids() const;
     void freezeWallpaperProcesses(bool freeze);
@@ -168,6 +172,7 @@ private:
     QTimer *m_crashWatchTimer = nullptr;
     QTimer *m_freezeTimer = nullptr;
     QTimer *m_audioGuardTimer = nullptr;
+    QTimer *m_fpsApplyTimer = nullptr;
     QTimer *m_propsFlushTimer = nullptr;
 
     WallpaperItem m_currentItem;
@@ -198,6 +203,9 @@ private:
     QJsonObject m_flatProps;
     QSize m_targetSize{1920, 1080};
     int m_fpsLimit = 60;
+    int m_appliedFpsLimit = 0;
+    bool m_fpsDeferredWhilePaused = false;
+    bool m_preserveCanvasOnRestart = false;
     int m_volume = 50;
     double m_playbackSpeed = 1.0;
     bool m_muted = false;

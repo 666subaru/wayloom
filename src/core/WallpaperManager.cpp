@@ -98,7 +98,7 @@ void WallpaperManager::applyQualityPreset(const QString &preset) {
     }
     for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it) {
         if (it.value().backend) {
-            it.value().backend->setFpsLimit(targetFps);
+            it.value().backend->setFpsLimit(it.value().fpsThrottled ? qMin(30, targetFps) : targetFps);
         }
     }
     saveConfig();
@@ -169,7 +169,7 @@ void WallpaperManager::applyAutoHardwarePreset() {
     }
     for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it) {
         if (it.value().backend) {
-            it.value().backend->setFpsLimit(m_hw.recommendedFps);
+            it.value().backend->setFpsLimit(it.value().fpsThrottled ? qMin(30, m_hw.recommendedFps) : m_hw.recommendedFps);
         }
     }
     saveConfig();
@@ -471,10 +471,14 @@ bool WallpaperManager::applySingleScreen(QScreen *screen,
     connect(backend, &WallpaperBackend::statusMessage, this, &WallpaperManager::statusChanged);
     connect(backend, &WallpaperBackend::errorOccurred, this, &WallpaperManager::errorOccurred);
 
+    const bool battFps30 = HardwareDetector::isOnBatteryPower() &&
+                           (m_config.onBatteryAction == QLatin1String("fps30"));
+    const int effectiveFps = battFps30 ? qMin(30, cfg.fpsLimit) : cfg.fpsLimit;
+
     backend->setScaleMode(cfg.scaleMode);
     backend->setVolume(cfg.volume);
     backend->setMuted(forceMuted ? true : cfg.muted);
-    backend->setFpsLimit(cfg.fpsLimit);
+    backend->setFpsLimit(effectiveFps);
     backend->setPlaybackSpeed(cfg.playbackSpeed);
     backend->setFlipHorizontal(cfg.flipHorizontal);
     backend->setInteractive(cfg.interactive);
@@ -511,6 +515,7 @@ bool WallpaperManager::applySingleScreen(QScreen *screen,
     session.backend = backend;
     session.item = item;
     session.resolvedMode = mode;
+    session.fpsThrottled = battFps30;
     m_sessions.insert(screenName, session);
 
     ScreenWallpaperConfig persisted = cfg;
@@ -835,11 +840,28 @@ void WallpaperManager::setScaleMode(const QString &screenName, ScaleMode mode) {
 }
 
 void WallpaperManager::setFpsLimit(const QString &screenName, int fps) {
-    if (auto it = m_sessions.find(screenName); it != m_sessions.end() && it->backend) {
-        it->backend->setFpsLimit(fps);
+    const int clamped = qBound(10, fps, 240);
+    if (auto it = m_sessions.find(screenName); it != m_sessions.end()) {
+        if (it->backend) {
+            it->backend->setFpsLimit(it->fpsThrottled ? qMin(30, clamped) : clamped);
+        } else if (!it->mirrorSourceScreen.isEmpty()) {
+            if (auto src = m_sessions.find(it->mirrorSourceScreen); src != m_sessions.end() && src->backend) {
+                src->backend->setFpsLimit(src->fpsThrottled ? qMin(30, clamped) : clamped);
+            }
+            if (m_config.screens.contains(it->mirrorSourceScreen)) {
+                m_config.screens[it->mirrorSourceScreen].fpsLimit = clamped;
+            }
+        }
     }
     if (m_config.screens.contains(screenName)) {
-        m_config.screens[screenName].fpsLimit = fps;
+        m_config.screens[screenName].fpsLimit = clamped;
+        if (m_config.displayMode != DisplayMode::PerMonitor) {
+            for (auto sit = m_sessions.constBegin(); sit != m_sessions.constEnd(); ++sit) {
+                if (m_config.screens.contains(sit.key())) {
+                    m_config.screens[sit.key()].fpsLimit = clamped;
+                }
+            }
+        }
         saveConfigSoon();
     }
 }
@@ -1528,7 +1550,7 @@ void WallpaperManager::reapplyPowerPolicy() {
             const int baseFps = m_config.screens.contains(screenName)
                 ? m_config.screens.value(screenName).fpsLimit
                 : 60;
-            s.backend->setFpsLimit(wantFps30 ? 30 : baseFps);
+            s.backend->setFpsLimit(wantFps30 ? qMin(30, baseFps) : baseFps);
         }
     }
 
