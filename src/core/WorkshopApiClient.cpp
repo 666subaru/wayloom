@@ -88,7 +88,7 @@ void WorkshopApiClient::fetchBrowsePage(const WorkshopQuery &query) {
 
     QNetworkRequest req(url);
     const QString ver = QCoreApplication::applicationVersion().isEmpty()
-                            ? QStringLiteral("0.4.0")
+                            ? QStringLiteral("0.5.4")
                             : QCoreApplication::applicationVersion();
     req.setHeader(QNetworkRequest::UserAgentHeader,
                   QStringLiteral("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 Wayloom/%1").arg(ver));
@@ -243,7 +243,7 @@ void WorkshopApiClient::fetchImage(const QString &url, const QString &cacheKey, 
 
     QNetworkRequest req{QUrl(targetUrl)};
     const QString ver = QCoreApplication::applicationVersion().isEmpty()
-                            ? QStringLiteral("0.4.0")
+                            ? QStringLiteral("0.5.4")
                             : QCoreApplication::applicationVersion();
     req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Wayloom/%1").arg(ver));
     req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
