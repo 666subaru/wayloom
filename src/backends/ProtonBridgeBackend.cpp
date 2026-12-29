@@ -19,6 +19,7 @@
 #include <QWheelEvent>
 
 #include <csignal>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -680,6 +681,234 @@ QString ProtonBridgeBackend::prepareColorFixedMfMediaEngine(const ProtonRuntime 
     return stagedDll;
 }
 
+namespace {
+QString readWeVersionJson(const QString &dir) {
+    QFile f(dir + QStringLiteral("/version.json"));
+    if (!f.open(QIODevice::ReadOnly)) {
+        return {};
+    }
+    const QJsonDocument doc = QJsonDocument::fromJson(f.readAll());
+    if (!doc.isObject()) {
+        return {};
+    }
+    return doc.object().value(QStringLiteral("version")).toString().trimmed();
+}
+
+int compareDotVersions(const QString &a, const QString &b) {
+    const QStringList pa = a.split(QLatin1Char('.'), Qt::SkipEmptyParts);
+    const QStringList pb = b.split(QLatin1Char('.'), Qt::SkipEmptyParts);
+    const int n = qMax(pa.size(), pb.size());
+    for (int i = 0; i < n; ++i) {
+        const int va = (i < pa.size()) ? pa[i].toInt() : 0;
+        const int vb = (i < pb.size()) ? pb[i].toInt() : 0;
+        if (va != vb) {
+            return (va > vb) ? 1 : -1;
+        }
+    }
+    return 0;
+}
+
+bool shouldSkipShadowEntry(const QString &name, int depth) {
+    const QString lower = name.toLower();
+    if (lower.endsWith(QStringLiteral(".mdmp")) || lower.endsWith(QStringLiteral(".dxvk-cache"))) {
+        return true;
+    }
+    if (depth == 0) {
+        return lower == QLatin1String("config.json") ||
+               lower == QLatin1String("config_backups") ||
+               lower == QLatin1String("log.txt") ||
+               lower == QLatin1String("distribution");
+    }
+    if (depth == 1) {
+        return lower == QLatin1String("playliststatetime.bin") ||
+               lower == QLatin1String("workshopcache.json");
+    }
+    return false;
+}
+
+bool ensureSymlinkTarget(const QString &linkPath, const QString &targetPath) {
+    const QByteArray linkBytes = linkPath.toUtf8();
+    const QByteArray targetBytes = targetPath.toUtf8();
+    struct stat st {};
+    if (::lstat(linkBytes.constData(), &st) == 0) {
+        if (S_ISLNK(st.st_mode)) {
+            QByteArray buf(4096, '\0');
+            const ssize_t len = ::readlink(linkBytes.constData(), buf.data(), buf.size() - 1);
+            if (len > 0 && QByteArray(buf.constData(), len) == targetBytes) {
+                return true;
+            }
+            ::unlink(linkBytes.constData());
+        } else if (S_ISDIR(st.st_mode)) {
+            QDir(linkPath).removeRecursively();
+        } else {
+            ::unlink(linkBytes.constData());
+        }
+    }
+    return ::symlink(targetBytes.constData(), linkBytes.constData()) == 0;
+}
+
+bool syncRuntimeOverlayDir(const QString &baseDir,
+                           const QString &overlayDir,
+                           const QString &outDir,
+                           int depth) {
+    if (!QDir().mkpath(outDir)) {
+        return false;
+    }
+    if (depth == 0) {
+        ::chmod(outDir.toUtf8().constData(), 0700);
+    }
+
+    QSet<QString> names;
+    const QDir::Filters listFlags = QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden;
+    for (const QString &e : QDir(baseDir).entryList(listFlags)) {
+        if (!shouldSkipShadowEntry(e, depth)) {
+            names.insert(e);
+        }
+    }
+    const bool hasOverlayDir = !overlayDir.isEmpty() && QFileInfo(overlayDir).isDir();
+    if (hasOverlayDir) {
+        for (const QString &e : QDir(overlayDir).entryList(listFlags)) {
+            if (!shouldSkipShadowEntry(e, depth)) {
+                names.insert(e);
+            }
+        }
+    }
+
+    // Prune stale or broken symlinks that no longer exist in Steam's install/distribution tree
+    for (const QFileInfo &existing : QDir(outDir).entryInfoList(listFlags | QDir::System)) {
+        if (existing.isSymLink() && !names.contains(existing.fileName())) {
+            ::unlink(existing.absoluteFilePath().toUtf8().constData());
+        }
+    }
+
+    for (const QString &name : names) {
+        const QString basePath = baseDir + QLatin1Char('/') + name;
+        const QString overlayPath = hasOverlayDir ? (overlayDir + QLatin1Char('/') + name) : QString();
+        const QString outPath = outDir + QLatin1Char('/') + name;
+
+        const QFileInfo baseFi(basePath);
+        const QFileInfo overlayFi(overlayPath);
+        const bool baseExists = baseFi.exists() || baseFi.isSymLink();
+        const bool overlayExists = hasOverlayDir && (overlayFi.exists() || overlayFi.isSymLink());
+
+        if (baseExists && overlayExists &&
+            baseFi.isDir() && !baseFi.isSymLink() &&
+            overlayFi.isDir() && !overlayFi.isSymLink() &&
+            depth < 3) {
+            struct stat st {};
+            if (::lstat(outPath.toUtf8().constData(), &st) == 0 && S_ISLNK(st.st_mode)) {
+                ::unlink(outPath.toUtf8().constData());
+            }
+            if (!syncRuntimeOverlayDir(basePath, overlayPath, outPath, depth + 1)) {
+                return false;
+            }
+        } else {
+            const QString target = overlayExists ? overlayPath : basePath;
+            if (!ensureSymlinkTarget(outPath, target)) {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+bool writeRegularFileAtomic(const QString &path, const QByteArray &bytes) {
+    const QString tmpPath = path + QStringLiteral(".tmp.%1").arg(::getpid());
+    const QByteArray tmpBytes = tmpPath.toUtf8();
+    ::unlink(tmpBytes.constData());
+    const int fd = ::open(tmpBytes.constData(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+    if (fd < 0) {
+        return false;
+    }
+    qint64 off = 0;
+    while (off < bytes.size()) {
+        const ssize_t n = ::write(fd, bytes.constData() + off, static_cast<size_t>(bytes.size() - off));
+        if (n <= 0) {
+            ::close(fd);
+            ::unlink(tmpBytes.constData());
+            return false;
+        }
+        off += n;
+    }
+    ::fsync(fd);
+    ::close(fd);
+    const QByteArray dstBytes = path.toUtf8();
+    struct stat st {};
+    if (::lstat(dstBytes.constData(), &st) == 0 && S_ISLNK(st.st_mode)) {
+        ::unlink(dstBytes.constData());
+    }
+    if (::rename(tmpBytes.constData(), dstBytes.constData()) != 0) {
+        ::unlink(tmpBytes.constData());
+        return false;
+    }
+    return true;
+}
+} // namespace
+
+QString ProtonBridgeBackend::prepareIsolatedRuntimeDir(const QString &steamWeExe,
+                                                       const QString &compatDir,
+                                                       QString *resolvedVersionOut,
+                                                       bool *usedDistributionOut) {
+    if (resolvedVersionOut) resolvedVersionOut->clear();
+    if (usedDistributionOut) *usedDistributionOut = false;
+
+    const QFileInfo exeInfo(steamWeExe);
+    const QString steamWeDir = exeInfo.absolutePath();
+    const QString exeName = exeInfo.fileName();
+    if (steamWeDir.isEmpty() || exeName.isEmpty() || compatDir.isEmpty() || !exeInfo.exists()) {
+        return steamWeExe;
+    }
+
+    // Steam stages Wallpaper Engine updates into <weDir>/distribution/ while updating
+    // assets/shaders/ in place. Without overlaying distribution/, launching root wallpaper64.exe
+    // directly on Linux runs an older binary against newer shaders (e.g. missing uniform
+    // g_ParticleNearFadePlane in 2.8.52 vs 2.9.x genericparticle.geom), clipping or hiding
+    // smoke/flame/fog particle layers. Stage an isolated symlink overlay inside compatDir so
+    // Steam's wallpaper_engine directory is never modified.
+    const QString distDir = steamWeDir + QStringLiteral("/distribution");
+    const QString distExe = distDir + QLatin1Char('/') + exeName;
+    const QString rootVer = readWeVersionJson(steamWeDir);
+    const QString distVer = readWeVersionJson(distDir);
+    bool useDist = false;
+    if (QFileInfo::exists(distExe)) {
+        const int cmp = (!distVer.isEmpty() && !rootVer.isEmpty()) ? compareDotVersions(distVer, rootVer) : 0;
+        if ((!distVer.isEmpty() && rootVer.isEmpty()) || cmp > 0) {
+            useDist = true;
+        } else if (cmp == 0 && QFileInfo(distExe).lastModified() >= exeInfo.lastModified()) {
+            useDist = true;
+        }
+    }
+
+    const QString runtimeDir = compatDir + QStringLiteral("/we-runtime");
+    if (!syncRuntimeOverlayDir(steamWeDir, useDist ? distDir : QString(), runtimeDir, 0)) {
+        return steamWeExe;
+    }
+
+    // Seed isolated config.json from Steam's read-only config.json if missing (never symlink!)
+    const QString isolatedCfg = runtimeDir + QStringLiteral("/config.json");
+    struct stat cfgSt {};
+    const bool cfgIsRegular = (::lstat(isolatedCfg.toUtf8().constData(), &cfgSt) == 0 && S_ISREG(cfgSt.st_mode));
+    if (!cfgIsRegular) {
+        QFile srcCfg(steamWeDir + QStringLiteral("/config.json"));
+        if (srcCfg.open(QIODevice::ReadOnly)) {
+            writeRegularFileAtomic(isolatedCfg, srcCfg.readAll());
+        }
+    }
+
+    const QString stagedExe = runtimeDir + QLatin1Char('/') + exeName;
+    if (!QFileInfo::exists(stagedExe)) {
+        return steamWeExe;
+    }
+
+    if (resolvedVersionOut) {
+        *resolvedVersionOut = useDist && !distVer.isEmpty() ? distVer : rootVer;
+    }
+    if (usedDistributionOut) {
+        *usedDistributionOut = useDist;
+    }
+    return stagedExe;
+}
+
 void ProtonBridgeBackend::cleanupIsolatedPrefix(const EnvironmentStatus &env,
                                                 const QString &preferredProton,
                                                 const QString &targetCompatDir) {
@@ -1129,8 +1358,14 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
     const QString compatDir = isolatedCompatDataPath(rt, m_screenName);
     cleanupIsolatedPrefix(m_env, rt.protonScript, compatDir);
     m_activeCompatDir = compatDir;
-    const QString weDir = QFileInfo(m_env.wallpaperEngineExe).absolutePath();
+    const QString steamWeDir = QFileInfo(m_env.wallpaperEngineExe).absolutePath();
+    QString resolvedWeVersion;
+    bool usedDistributionOverlay = false;
+    const QString stagedWeExe = prepareIsolatedRuntimeDir(
+        m_env.wallpaperEngineExe, compatDir, &resolvedWeVersion, &usedDistributionOverlay);
+    const QString weDir = QFileInfo(stagedWeExe).absolutePath();
     m_activeWeDir = weDir;
+    m_activeWeExe = stagedWeExe;
     m_mdmpSnapshot = listCrashDumps(weDir);
     QFile::remove(m_displayHandshakeFile);
     QFile::remove(m_cmdQueueFile);
@@ -1154,6 +1389,8 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
             ts << "Proton    : " << rt.name << " (major=" << rt.majorVersion
                << ", codecs=" << (rt.hasFullMediaCodecs ? "full" : "stock")
                << ", SLR=" << (rt.requiresSlr ? "yes" : "no") << ")\n";
+            ts << "WE Engine : " << (resolvedWeVersion.isEmpty() ? QStringLiteral("unknown") : resolvedWeVersion)
+               << (usedDistributionOverlay ? " (isolated distribution/ overlay)" : " (isolated runtime)") << "\n";
             if (!m_forcedRuntimeScript.isEmpty()) {
                 ts << "Strategy  : Auto-selected compatible runtime for embedded video-texture scene\n";
             }
@@ -1191,7 +1428,9 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
     QProcessEnvironment procEnv = cleanHostEnvironment();
     procEnv.insert(QStringLiteral("STEAM_COMPAT_CLIENT_INSTALL_PATH"), m_env.steamRoot);
     procEnv.insert(QStringLiteral("STEAM_COMPAT_DATA_PATH"), compatDir);
-    procEnv.insert(QStringLiteral("STEAM_COMPAT_INSTALL_PATH"), weDir);
+    // Keep STEAM_COMPAT_INSTALL_PATH on Steam's real install dir so pressure-vessel mounts
+    // it even when located on an external Steam library and symlinks from we-runtime resolve.
+    procEnv.insert(QStringLiteral("STEAM_COMPAT_INSTALL_PATH"), steamWeDir);
     procEnv.insert(QStringLiteral("SteamAppId"), QStringLiteral("431960"));
     procEnv.insert(QStringLiteral("SteamGameId"), QStringLiteral("431960"));
     procEnv.insert(QStringLiteral("GAMEID"), QStringLiteral("umu-431960"));
@@ -1217,7 +1456,7 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
         procEnv.insert(QStringLiteral("WINEDLLOVERRIDES"), dllOverrides.join(QLatin1Char(';')));
     }
     procEnv.insert(QStringLiteral("WE_DIR"), weDir);
-    procEnv.insert(QStringLiteral("WE_EXE"), m_env.wallpaperEngineExe);
+    procEnv.insert(QStringLiteral("WE_EXE"), stagedWeExe);
     procEnv.insert(QStringLiteral("WE_TARGET"), m_currentTargetFile);
     procEnv.insert(QStringLiteral("WE_TITLE"), m_windowTitle);
     procEnv.insert(QStringLiteral("WE_W"), QString::number(m_targetSize.width()));
@@ -1256,7 +1495,7 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile) {
     const QString cacheDir = QFileInfo(logFilePath()).absolutePath();
     const QString batLinuxPath = cacheDir + QStringLiteral("/launch_") + m_windowTitle + QStringLiteral(".bat");
     const QString batWinPath = ProtonFinder::toWinePath(batLinuxPath);
-    const QString weExeWin = ProtonFinder::toWinePath(m_env.wallpaperEngineExe);
+    const QString weExeWin = ProtonFinder::toWinePath(stagedWeExe);
     const QString cmdWinPath = ProtonFinder::toWinePath(m_cmdQueueFile);
     if (!isSafeBatPath(weExeWin) || !isSafeBatPath(m_currentTargetFile) || !isSafeBatPath(cmdWinPath)) {
         const QString err = QStringLiteral("Güvenlik uyarısı: Duvar kağıdı veya yol geçersiz karakterler içeriyor.");
@@ -1687,7 +1926,8 @@ void ProtonBridgeBackend::sendControlCommand(const QStringList &weArgs) {
         valid = true;
     }
 
-    const QString weExeWin = ProtonFinder::toWinePath(m_env.wallpaperEngineExe);
+    const QString activeExe = m_activeWeExe.isEmpty() ? m_env.wallpaperEngineExe : m_activeWeExe;
+    const QString weExeWin = ProtonFinder::toWinePath(activeExe);
     if (!valid || weExeWin.isEmpty() || kUnsafeExeRe.match(weExeWin).hasMatch()) {
         appendLog(QStringLiteral("[Wayloom] Rejected unsafe control command: %1")
                       .arg(weArgs.join(QLatin1Char(' '))), false);
@@ -2166,7 +2406,8 @@ void ProtonBridgeBackend::flushPendingProperties() {
     }
 
     static const QRegularExpression kUnsafeBatPathRe(QStringLiteral(R"([\r\n"%&|<>^!])"));
-    const QString weExeWin = ProtonFinder::toWinePath(m_env.wallpaperEngineExe);
+    const QString activeExe = m_activeWeExe.isEmpty() ? m_env.wallpaperEngineExe : m_activeWeExe;
+    const QString weExeWin = ProtonFinder::toWinePath(activeExe);
     const QString propsWinPath = ProtonFinder::toWinePath(m_propsTempFile);
     if (weExeWin.isEmpty() || propsWinPath.isEmpty() ||
         kUnsafeBatPathRe.match(weExeWin).hasMatch() ||

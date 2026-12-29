@@ -106,6 +106,10 @@ public:
                                       const QString &targetCompatDir = {});
     static bool sceneContainsVideoTexture(const QString &wallpaperDir);
     static QString prepareColorFixedMfMediaEngine(const ProtonRuntime &rt, const QString &compatDir);
+    static QString prepareIsolatedRuntimeDir(const QString &steamWeExe,
+                                             const QString &compatDir,
+                                             QString *resolvedVersionOut = nullptr,
+                                             bool *usedDistributionOut = nullptr);
 
 Q_SIGNALS:
     void frameCaptured(int width, int height, double nonBlackPercent);
@@ -169,6 +173,7 @@ private:
     WallpaperItem m_currentItem;
     ProtonRuntime m_activeRuntime;
     QString m_activeWeDir;
+    QString m_activeWeExe;
     QString m_activeCompatDir;
     QVector<qint64> m_frozenPids;
     bool m_audioMuteTarget = false;
