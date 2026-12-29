@@ -1,6 +1,7 @@
 #include "ProtonBridgeBackend.h"
 #include "core/HostEnv.h"
 
+#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDir>
 #include <QFile>
@@ -20,6 +21,7 @@
 #include <QWheelEvent>
 
 #include <csignal>
+#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -751,23 +753,107 @@ QString normalizeSceneQuality(const QString &quality) {
     return QStringLiteral("high");
 }
 
+void hashRuntimeTree(const QString &dirPath,
+                     const QString &relPrefix,
+                     int depth,
+                     QCryptographicHash &hash) {
+    if (dirPath.isEmpty() || depth >= 16) {
+        return;
+    }
+    const QByteArray dirBytes = dirPath.toUtf8();
+    DIR *dir = ::opendir(dirBytes.constData());
+    if (!dir) {
+        return;
+    }
+    const int dfd = ::dirfd(dir);
+
+    struct EntryInfo {
+        QByteArray rawName;
+        QString name;
+        bool isRealDir = false;
+        uint8_t typeTag = 0; // 1=dir, 2=symlink, 3=reg/other
+        qint64 size = 0;
+        qint64 mtimeSec = 0;
+        qint64 mtimeNsec = 0;
+    };
+    QVector<EntryInfo> entries;
+    while (struct dirent *ent = ::readdir(dir)) {
+        const char *cname = ent->d_name;
+        if (cname[0] == '.' && (cname[1] == '\0' || (cname[1] == '.' && cname[2] == '\0'))) {
+            continue;
+        }
+        const QByteArray rawName(cname);
+        const QString name = QString::fromUtf8(rawName);
+        if (shouldSkipShadowEntry(relPrefix, name)) {
+            continue;
+        }
+        struct stat st {};
+        if (::fstatat(dfd, cname, &st, AT_SYMLINK_NOFOLLOW) != 0) {
+            continue;
+        }
+        EntryInfo ei;
+        ei.rawName = rawName;
+        ei.name = name;
+        if (S_ISDIR(st.st_mode)) {
+            ei.isRealDir = true;
+            ei.typeTag = 1;
+        } else if (S_ISLNK(st.st_mode)) {
+            ei.typeTag = 2;
+            ei.size = static_cast<qint64>(st.st_size);
+            ei.mtimeSec = static_cast<qint64>(st.st_mtim.tv_sec);
+            ei.mtimeNsec = static_cast<qint64>(st.st_mtim.tv_nsec);
+        } else {
+            ei.typeTag = 3;
+            ei.size = static_cast<qint64>(st.st_size);
+            ei.mtimeSec = static_cast<qint64>(st.st_mtim.tv_sec);
+            ei.mtimeNsec = static_cast<qint64>(st.st_mtim.tv_nsec);
+        }
+        entries.append(std::move(ei));
+    }
+    ::closedir(dir);
+
+    std::sort(entries.begin(), entries.end(), [](const EntryInfo &a, const EntryInfo &b) {
+        return a.rawName < b.rawName;
+    });
+
+    const QByteArray prefixBytes = relPrefix.toUtf8();
+    hash.addData("D:");
+    hash.addData(prefixBytes);
+    hash.addData("\n");
+    for (const EntryInfo &ei : entries) {
+        char meta[96];
+        const int n = std::snprintf(meta, sizeof(meta), "%u:%lld:%lld:%lld:",
+                                    static_cast<unsigned>(ei.typeTag),
+                                    static_cast<long long>(ei.size),
+                                    static_cast<long long>(ei.mtimeSec),
+                                    static_cast<long long>(ei.mtimeNsec));
+        if (n > 0) {
+            hash.addData(QByteArrayView(meta, n));
+        }
+        hash.addData(ei.rawName);
+        hash.addData("\n");
+        if (ei.isRealDir) {
+            const QString childPath = dirPath + QLatin1Char('/') + ei.name;
+            const QString childRel = relPrefix.isEmpty() ? ei.name : (relPrefix + QLatin1Char('/') + ei.name);
+            hashRuntimeTree(childPath, childRel, depth + 1, hash);
+        }
+    }
+}
+
 QString computeRuntimeStamp(const QString &steamWeDir,
                             const QString &exeName,
                             bool useDist,
                             const QString &rootVer,
                             const QString &distVer) {
-    static constexpr int kLayoutVersion = 3;
-    auto statSig = [](const QString &p) -> QString {
-        struct stat st {};
-        if (::lstat(p.toUtf8().constData(), &st) != 0) {
-            return QStringLiteral("-");
-        }
-        return QStringLiteral("%1:%2:%3")
-            .arg(static_cast<qint64>(st.st_size))
-            .arg(static_cast<qint64>(st.st_mtim.tv_sec))
-            .arg(static_cast<qint64>(st.st_mtim.tv_nsec));
-    };
-    const QString distDir = steamWeDir + QStringLiteral("/distribution");
+    static constexpr int kLayoutVersion = 4;
+    QCryptographicHash baseHash(QCryptographicHash::Sha256);
+    hashRuntimeTree(steamWeDir, QString(), 0, baseHash);
+
+    QCryptographicHash distHash(QCryptographicHash::Sha256);
+    if (useDist) {
+        hashRuntimeTree(steamWeDir + QStringLiteral("/distribution"), QString(), 0, distHash);
+    }
+
     const QStringList parts = {
         QStringLiteral("v=%1").arg(kLayoutVersion),
         QStringLiteral("dir=%1").arg(steamWeDir),
@@ -775,14 +861,9 @@ QString computeRuntimeStamp(const QString &steamWeDir,
         QStringLiteral("dist=%1").arg(useDist ? 1 : 0),
         QStringLiteral("rver=%1").arg(rootVer),
         QStringLiteral("dver=%1").arg(distVer),
-        QStringLiteral("root=%1").arg(statSig(steamWeDir)),
-        QStringLiteral("rexe=%1").arg(statSig(steamWeDir + QLatin1Char('/') + exeName)),
-        QStringLiteral("dexe=%1").arg(statSig(distDir + QLatin1Char('/') + exeName)),
-        QStringLiteral("assets=%1").arg(statSig(steamWeDir + QStringLiteral("/assets"))),
-        QStringLiteral("shaders=%1").arg(statSig(steamWeDir + QStringLiteral("/assets/shaders"))),
-        QStringLiteral("bin=%1").arg(statSig(steamWeDir + QStringLiteral("/bin"))),
-        QStringLiteral("dbin=%1").arg(statSig(distDir + QStringLiteral("/bin"))),
-        QStringLiteral("proj=%1").arg(statSig(steamWeDir + QStringLiteral("/projects/defaultprojects"))),
+        QStringLiteral("base=%1").arg(QString::fromLatin1(baseHash.result().toHex())),
+        QStringLiteral("overlay=%1").arg(useDist ? QString::fromLatin1(distHash.result().toHex())
+                                                 : QStringLiteral("-")),
     };
     return parts.join(QLatin1Char('\n')) + QLatin1Char('\n');
 }
@@ -811,6 +892,26 @@ bool ensureSymlinkTarget(const QString &linkPath, const QString &targetPath) {
         }
     }
     return ::symlink(targetBytes.constData(), linkBytes.constData()) == 0;
+}
+
+void pruneStaleSymlinkSubtree(const QString &dirPath, int depth) {
+    if (depth >= 16) {
+        return;
+    }
+    const QDir::Filters flags = QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden | QDir::System;
+    for (const QFileInfo &e : QDir(dirPath).entryInfoList(flags)) {
+        const QByteArray p = e.absoluteFilePath().toUtf8();
+        struct stat st {};
+        if (::lstat(p.constData(), &st) != 0) {
+            continue;
+        }
+        if (S_ISLNK(st.st_mode)) {
+            ::unlink(p.constData());
+        } else if (S_ISDIR(st.st_mode)) {
+            pruneStaleSymlinkSubtree(e.absoluteFilePath(), depth + 1);
+        }
+    }
+    ::rmdir(dirPath.toUtf8().constData());
 }
 
 bool syncRuntimeOverlayDir(const QString &baseDir,
@@ -852,10 +953,23 @@ bool syncRuntimeOverlayDir(const QString &baseDir,
         }
     }
 
-    // Prune stale or broken symlinks that no longer exist in Steam's install/distribution tree
+    // Prune stale or broken symlinks (and directories that only held stale symlinks)
+    // that no longer exist in Steam's install/distribution tree, while preserving
+    // runtime-generated files/caches (blobsSM*, config.json, log.txt, etc.).
     for (const QFileInfo &existing : QDir(outDir).entryInfoList(listFlags | QDir::System)) {
-        if (existing.isSymLink() && !names.contains(existing.fileName())) {
-            ::unlink(existing.absoluteFilePath().toUtf8().constData());
+        const QString ename = existing.fileName();
+        if (names.contains(ename)) {
+            continue;
+        }
+        const QString fullPath = existing.absoluteFilePath();
+        struct stat est {};
+        if (::lstat(fullPath.toUtf8().constData(), &est) != 0) {
+            continue;
+        }
+        if (S_ISLNK(est.st_mode)) {
+            ::unlink(fullPath.toUtf8().constData());
+        } else if (S_ISDIR(est.st_mode) && !shouldSkipShadowEntry(relPrefix, ename)) {
+            pruneStaleSymlinkSubtree(fullPath, depth + 1);
         }
     }
 
