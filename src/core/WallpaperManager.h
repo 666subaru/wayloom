@@ -56,7 +56,9 @@ public:
 
     void applyAutoHardwarePreset();
     int fpsForQualityPreset(const QString &preset) const;
+    QString resolvedSceneQuality() const;
     void applyQualityPreset(const QString &preset);
+    void applySceneQuality(const QString &quality);
     void restartActiveProtonSessions();
 
     // Multi-monitor display modes & profiles

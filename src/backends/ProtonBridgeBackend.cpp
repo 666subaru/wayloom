@@ -735,7 +735,20 @@ bool shouldSkipShadowEntry(const QString &parentRel, const QString &name) {
         return lower == QLatin1String("uicache") ||
                lower == QLatin1String("thumbnails");
     }
+    if (parentRel.compare(QLatin1String("assets/materials/util"), Qt::CaseInsensitive) == 0) {
+        return lower == QLatin1String("combine_hdr_upsample.json") ||
+               lower == QLatin1String("combine_srgb.json");
+    }
     return false;
+}
+
+QString normalizeSceneQuality(const QString &quality) {
+    const QString q = quality.trimmed().toLower();
+    if (q == QLatin1String("low") || q == QLatin1String("medium") ||
+        q == QLatin1String("high") || q == QLatin1String("ultra")) {
+        return q;
+    }
+    return QStringLiteral("high");
 }
 
 QString computeRuntimeStamp(const QString &steamWeDir,
@@ -743,7 +756,7 @@ QString computeRuntimeStamp(const QString &steamWeDir,
                             bool useDist,
                             const QString &rootVer,
                             const QString &distVer) {
-    static constexpr int kLayoutVersion = 2;
+    static constexpr int kLayoutVersion = 3;
     auto statSig = [](const QString &p) -> QString {
         struct stat st {};
         if (::lstat(p.toUtf8().constData(), &st) != 0) {
@@ -981,6 +994,55 @@ QString ProtonBridgeBackend::prepareIsolatedRuntimeDir(const QString &steamWeExe
         }
     }
 
+    // On Windows, Wallpaper Engine renders HDR scenes into a DXGI_FORMAT_R16G16B16A16_FLOAT
+    // scRGB swapchain and applies sRGB->Linear (lin(albedo) = pow(v, 2.4)) in combine_hdr.frag
+    // and passthroughsrgb.frag, relying on Windows DWM to re-encode scRGB Linear->sRGB on display.
+    // Under Linux/Proton SDR swapchains (VK_FORMAT_B8G8R8A8_UNORM), there is no DWM scRGB pass,
+    // so that lin() call crushes every HDR scene by pow(v, 2.4). Stage Wallpaper Engine's own
+    // LINEAR: 1 combo (saturate(albedo + bloom) directly in sRGB) and passthrough in isolated
+    // we-runtime/assets/materials/util/ without touching Steam's folder.
+    {
+        const QString utilDir = runtimeDir + QStringLiteral("/assets/materials/util");
+        if (isRealDirectory(utilDir) || QDir().mkpath(utilDir)) {
+            auto ensureRegularContent = [](const QString &path, const QByteArray &want) {
+                struct stat st {};
+                const bool isReg = (::lstat(path.toUtf8().constData(), &st) == 0 && S_ISREG(st.st_mode));
+                if (isReg && st.st_size == want.size()) {
+                    QFile f(path);
+                    if (f.open(QIODevice::ReadOnly) && f.readAll() == want) {
+                        return;
+                    }
+                }
+                writeRegularFileAtomic(path, want);
+            };
+            static const QByteArray kCombineHdrLinear(
+                "{\n"
+                "\t\"passes\": [{\n"
+                "\t\t\"shader\": \"combine_hdr\",\n"
+                "\t\t\"cullmode\": \"nocull\",\n"
+                "\t\t\"depthtest\": \"disabled\",\n"
+                "\t\t\"depthwrite\": \"disabled\",\n"
+                "\t\t\"textures\": [\"_rt_FullFrameBuffer\"],\n"
+                "\t\t\"combos\": {\n"
+                "\t\t\t\"LINEAR\": 1\n"
+                "\t\t}\n"
+                "\t}]\n"
+                "}\n");
+            static const QByteArray kCombineSrgbPassthrough(
+                "{\n"
+                "\t\"passes\": [{\n"
+                "\t\t\"shader\": \"passthrough\",\n"
+                "\t\t\"cullmode\": \"nocull\",\n"
+                "\t\t\"depthtest\": \"disabled\",\n"
+                "\t\t\"depthwrite\": \"disabled\",\n"
+                "\t\t\"textures\": [\"_rt_FullFrameBuffer\"]\n"
+                "\t}]\n"
+                "}\n");
+            ensureRegularContent(utilDir + QStringLiteral("/combine_hdr_upsample.json"), kCombineHdrLinear);
+            ensureRegularContent(utilDir + QStringLiteral("/combine_srgb.json"), kCombineSrgbPassthrough);
+        }
+    }
+
     if (!QFileInfo::exists(stagedExe)) {
         return steamWeExe;
     }
@@ -996,11 +1058,13 @@ QString ProtonBridgeBackend::prepareIsolatedRuntimeDir(const QString &steamWeExe
 
 bool ProtonBridgeBackend::syncIsolatedWeConfig(const QString &steamWeDir,
                                                const QString &runtimeDir,
-                                               int fpsLimit) {
+                                               int fpsLimit,
+                                               const QString &sceneQuality) {
     if (runtimeDir.isEmpty()) {
         return false;
     }
     const int clampedFps = qBound(10, fpsLimit, 240);
+    const QString quality = normalizeSceneQuality(sceneQuality);
     const QString isolatedCfgPath = runtimeDir + QStringLiteral("/config.json");
 
     auto loadJsonObject = [](const QString &path, QJsonObject &out) -> bool {
@@ -1053,12 +1117,49 @@ bool ProtonBridgeBackend::syncIsolatedWeConfig(const QString &steamWeDir,
         user.insert(QStringLiteral("fps"), clampedFps);
         user.insert(QStringLiteral("highprecisiontimer"), true);
         user.insert(QStringLiteral("safemode"), false);
-        if (isFreshUser) {
+        user.insert(QStringLiteral("resolution"), QStringLiteral("full"));
+        user.insert(QStringLiteral("preset"), quality);
+
+        // Apply Wayloom's scene quality preset without wasting GPU on MSAA/PCSS in balanced modes:
+        // - low:    HDR/postprocessing off, reflections off, lightest GPU load
+        // - medium: HDR enabled (only runs on hdr:true scenes, 0 cost on SDR), no MSAA/SSAO/PCSS
+        // - high:   HDR enabled, high shadows/volumetrics/SSAO (3D scenes only), no wasteful MSAA
+        // - ultra:  full Wallpaper Engine Ultra (HDR + MSAA 2x + PCSS + Ultra shadows/SSAO/volumetrics)
+        if (quality == QLatin1String("low")) {
             user.insert(QStringLiteral("msaa"), QStringLiteral("none"));
-            user.insert(QStringLiteral("postprocessing"), QStringLiteral("enabled"));
-            user.insert(QStringLiteral("preset"), QStringLiteral("high"));
-            user.insert(QStringLiteral("resolution"), QStringLiteral("full"));
+            user.insert(QStringLiteral("postprocessing"), QStringLiteral("disabled"));
+            user.insert(QStringLiteral("reflection"), false);
+            user.insert(QStringLiteral("shadows"), QStringLiteral("low"));
+            user.insert(QStringLiteral("pcss"), false);
+            user.insert(QStringLiteral("ssao"), QStringLiteral("disabled"));
+            user.insert(QStringLiteral("volumetrics"), QStringLiteral("low"));
+        } else if (quality == QLatin1String("medium")) {
+            user.insert(QStringLiteral("msaa"), QStringLiteral("none"));
+            user.insert(QStringLiteral("postprocessing"), QStringLiteral("ultra"));
+            user.insert(QStringLiteral("reflection"), true);
+            user.insert(QStringLiteral("shadows"), QStringLiteral("medium"));
+            user.insert(QStringLiteral("pcss"), false);
+            user.insert(QStringLiteral("ssao"), QStringLiteral("disabled"));
+            user.insert(QStringLiteral("volumetrics"), QStringLiteral("medium"));
+        } else if (quality == QLatin1String("ultra")) {
+            user.insert(QStringLiteral("msaa"), QStringLiteral("x2"));
+            user.insert(QStringLiteral("postprocessing"), QStringLiteral("ultra"));
+            user.insert(QStringLiteral("reflection"), true);
+            user.insert(QStringLiteral("shadows"), QStringLiteral("ultra"));
+            user.insert(QStringLiteral("pcss"), true);
+            user.insert(QStringLiteral("ssao"), QStringLiteral("ultra"));
+            user.insert(QStringLiteral("volumetrics"), QStringLiteral("ultra"));
+        } else {
+            user.insert(QStringLiteral("msaa"), QStringLiteral("none"));
+            user.insert(QStringLiteral("postprocessing"), QStringLiteral("ultra"));
+            user.insert(QStringLiteral("reflection"), true);
+            user.insert(QStringLiteral("shadows"), QStringLiteral("high"));
+            user.insert(QStringLiteral("pcss"), false);
+            user.insert(QStringLiteral("ssao"), QStringLiteral("high"));
             user.insert(QStringLiteral("volumetrics"), QStringLiteral("high"));
+        }
+
+        if (isFreshUser) {
             user.insert(QStringLiteral("videoframework"), QStringLiteral("mfEngine"));
             user.insert(QStringLiteral("videohardwareacceleration"), true);
         }
@@ -1606,6 +1707,7 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile, bool pre
     m_preserveCanvasOnRestart = preserveCanvasFrame;
     m_fpsDeferredWhilePaused = false;
     m_appliedFpsLimit = m_fpsLimit;
+    m_appliedQualityPreset = m_qualityPreset;
 
     const ProtonRuntime rt = selectProtonRuntime();
     if (m_env.wallpaperEngineExe.isEmpty() || rt.protonScript.isEmpty()) {
@@ -1628,7 +1730,8 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile, bool pre
     const QString stagedWeExe = prepareIsolatedRuntimeDir(
         m_env.wallpaperEngineExe, compatDir, &resolvedWeVersion, &usedDistributionOverlay);
     const QString weDir = QFileInfo(stagedWeExe).absolutePath();
-    const bool fpsConfigSynced = (weDir != steamWeDir) && syncIsolatedWeConfig(steamWeDir, weDir, m_fpsLimit);
+    const bool fpsConfigSynced = (weDir != steamWeDir) &&
+        syncIsolatedWeConfig(steamWeDir, weDir, m_fpsLimit, m_qualityPreset);
     m_activeWeDir = weDir;
     m_activeWeExe = stagedWeExe;
     m_mdmpSnapshot = listCrashDumps(weDir);
@@ -1658,6 +1761,9 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile, bool pre
                << (usedDistributionOverlay ? " (isolated distribution/ overlay)" : " (isolated runtime)") << "\n";
             ts << "FPS Limit : " << m_fpsLimit << " FPS"
                << (fpsConfigSynced ? " (isolated config.json + gamescope -r)" : " (gamescope -r)") << "\n";
+            ts << "Quality   : " << m_qualityPreset
+               << " (HDR=" << (m_qualityPreset == QLatin1String("low") ? "off" : "on-linear")
+               << ", MSAA=" << (m_qualityPreset == QLatin1String("ultra") ? "x2" : "none") << ")\n";
             if (!m_forcedRuntimeScript.isEmpty()) {
                 ts << "Strategy  : Auto-selected compatible runtime for embedded video-texture scene\n";
             }
@@ -2520,6 +2626,12 @@ void ProtonBridgeBackend::setPaused(bool paused) {
     }
     m_paused = paused;
     if (paused) {
+        if (m_fpsApplyTimer && m_fpsApplyTimer->isActive()) {
+            m_fpsApplyTimer->stop();
+            if (m_fpsLimit != m_appliedFpsLimit || m_qualityPreset != m_appliedQualityPreset) {
+                m_fpsDeferredWhilePaused = true;
+            }
+        }
         // 1) Silence all PipeWire/PulseAudio audio streams immediately (<10ms)
         setBridgeAudioStreamsMuted(true);
         m_audioGuardTimer->start();
@@ -2560,9 +2672,13 @@ void ProtonBridgeBackend::setPaused(bool paused) {
                 m_propsDeferredWhileFrozen = false;
                 schedulePropertiesFlush();
             }
-            if (m_fpsDeferredWhilePaused && m_fpsLimit != m_appliedFpsLimit) {
+            if (m_fpsDeferredWhilePaused ||
+                m_fpsLimit != m_appliedFpsLimit ||
+                m_qualityPreset != m_appliedQualityPreset) {
                 m_fpsDeferredWhilePaused = false;
-                m_fpsApplyTimer->start();
+                if (m_fpsLimit != m_appliedFpsLimit || m_qualityPreset != m_appliedQualityPreset) {
+                    m_fpsApplyTimer->start();
+                }
             }
         }
 
@@ -2609,15 +2725,26 @@ void ProtonBridgeBackend::setScaleMode(ScaleMode mode) {
 }
 
 void ProtonBridgeBackend::onFpsApplyTimer() {
-    if (m_stopping || !m_bridgeProcess || m_fpsLimit == m_appliedFpsLimit) {
+    const bool fpsChanged = (m_fpsLimit != m_appliedFpsLimit);
+    const bool qualityChanged = (m_qualityPreset != m_appliedQualityPreset);
+    if (m_stopping || !m_bridgeProcess || (!fpsChanged && !qualityChanged)) {
         return;
     }
     if (m_paused) {
         m_fpsDeferredWhilePaused = true;
         return;
     }
-    appendLog(QStringLiteral("[Wayloom][%1] Applying per-screen FPS limit: %2 -> %3 FPS")
-                  .arg(m_screenName).arg(m_appliedFpsLimit).arg(m_fpsLimit), false);
+    if (fpsChanged && qualityChanged) {
+        appendLog(QStringLiteral("[Wayloom][%1] Applying per-screen FPS (%2 -> %3) and quality (%4 -> %5)")
+                      .arg(m_screenName).arg(m_appliedFpsLimit).arg(m_fpsLimit)
+                      .arg(m_appliedQualityPreset, m_qualityPreset), false);
+    } else if (qualityChanged) {
+        appendLog(QStringLiteral("[Wayloom][%1] Applying scene quality preset: %2 -> %3")
+                      .arg(m_screenName, m_appliedQualityPreset, m_qualityPreset), false);
+    } else {
+        appendLog(QStringLiteral("[Wayloom][%1] Applying per-screen FPS limit: %2 -> %3 FPS")
+                      .arg(m_screenName).arg(m_appliedFpsLimit).arg(m_fpsLimit), false);
+    }
     launchWithCurrentStrategy(true, true);
 }
 
@@ -2633,11 +2760,33 @@ void ProtonBridgeBackend::setFpsLimit(int fps) {
     if (!m_bridgeProcess || m_stopping) {
         return;
     }
+    const bool pendingDiff = (m_fpsLimit != m_appliedFpsLimit) || (m_qualityPreset != m_appliedQualityPreset);
     if (m_paused) {
-        m_fpsDeferredWhilePaused = true;
+        m_fpsDeferredWhilePaused = pendingDiff;
         return;
     }
-    if (m_fpsLimit != m_appliedFpsLimit) {
+    if (pendingDiff) {
+        m_fpsApplyTimer->start();
+    } else {
+        m_fpsApplyTimer->stop();
+    }
+}
+
+void ProtonBridgeBackend::setQualityPreset(const QString &preset) {
+    const QString normalized = normalizeSceneQuality(preset);
+    if (m_qualityPreset == normalized) {
+        return;
+    }
+    m_qualityPreset = normalized;
+    if (!m_bridgeProcess || m_stopping) {
+        return;
+    }
+    const bool pendingDiff = (m_fpsLimit != m_appliedFpsLimit) || (m_qualityPreset != m_appliedQualityPreset);
+    if (m_paused) {
+        m_fpsDeferredWhilePaused = pendingDiff;
+        return;
+    }
+    if (pendingDiff) {
         m_fpsApplyTimer->start();
     } else {
         m_fpsApplyTimer->stop();

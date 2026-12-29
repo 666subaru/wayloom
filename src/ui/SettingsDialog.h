@@ -33,6 +33,7 @@ private:
 
     // Performance & GPU
     QComboBox *m_qualityCombo = nullptr;
+    QComboBox *m_sceneQualityCombo = nullptr;
     QComboBox *m_gpuCombo = nullptr;
     QComboBox *m_batteryActionCombo = nullptr;
     QComboBox *m_fullscreenActionCombo = nullptr;

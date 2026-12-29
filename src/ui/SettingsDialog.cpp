@@ -119,6 +119,15 @@ SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
     int qIdx = m_qualityCombo->findData(m_manager->config().qualityPreset);
     if (qIdx >= 0) m_qualityCombo->setCurrentIndex(qIdx);
 
+    m_sceneQualityCombo = new QComboBox(perfTab);
+    m_sceneQualityCombo->addItem(L("squal.auto"), QStringLiteral("auto"));
+    m_sceneQualityCombo->addItem(L("squal.low"), QStringLiteral("low"));
+    m_sceneQualityCombo->addItem(L("squal.medium"), QStringLiteral("medium"));
+    m_sceneQualityCombo->addItem(L("squal.high"), QStringLiteral("high"));
+    m_sceneQualityCombo->addItem(L("squal.ultra"), QStringLiteral("ultra"));
+    int sqIdx = m_sceneQualityCombo->findData(m_manager->config().sceneQuality);
+    if (sqIdx >= 0) m_sceneQualityCombo->setCurrentIndex(sqIdx);
+
     m_gpuCombo = new QComboBox(perfTab);
     m_gpuCombo->addItem(L("set.gpu_auto"), QString());
     for (const auto &g : hw.gpus) {
@@ -147,6 +156,7 @@ SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
     if (fsIdx >= 0) m_fullscreenActionCombo->setCurrentIndex(fsIdx);
 
     perfForm->addRow(L("set.quality"), m_qualityCombo);
+    perfForm->addRow(L("set.scene_quality"), m_sceneQualityCombo);
     perfForm->addRow(L("set.gpu_select"), m_gpuCombo);
     perfForm->addRow(L("set.pause_battery"), m_batteryActionCombo);
     perfForm->addRow(L("set.pause_fullscreen"), m_fullscreenActionCombo);
@@ -493,11 +503,13 @@ SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
     connect(okBtn, &QPushButton::clicked, this, [this]() {
         const QString prevLang = m_manager->config().language;
         const QString prevQuality = m_manager->config().qualityPreset;
+        const QString prevSceneQuality = m_manager->config().sceneQuality;
         const QString prevProton = m_manager->config().preferredProton;
         const QString prevGpu = m_manager->config().preferredGpuPciId;
         const bool prevHeadless = m_manager->config().useHeadlessGamescope;
 
         m_manager->config().qualityPreset = m_qualityCombo->currentData().toString();
+        m_manager->config().sceneQuality = m_sceneQualityCombo->currentData().toString();
         m_manager->config().preferredGpuPciId = m_gpuCombo->currentData().toString();
         m_manager->config().onBatteryAction = m_batteryActionCombo->currentData().toString();
         m_manager->config().onFullscreenAction = m_fullscreenActionCombo->currentData().toString();
@@ -511,6 +523,9 @@ SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
 
         if (m_manager->config().qualityPreset != prevQuality) {
             m_manager->applyQualityPreset(m_manager->config().qualityPreset);
+        }
+        if (m_manager->config().sceneQuality != prevSceneQuality) {
+            m_manager->applySceneQuality(m_manager->config().sceneQuality);
         }
 
         // Immediately sync active Proton sessions if runtime, GPU, or isolation mode changed
@@ -558,6 +573,8 @@ void SettingsDialog::onAutoTuneClicked() {
     m_manager->applyAutoHardwarePreset();
     int qIdx = m_qualityCombo->findData(m_manager->config().qualityPreset);
     if (qIdx >= 0) m_qualityCombo->setCurrentIndex(qIdx);
+    int sqIdx = m_sceneQualityCombo->findData(m_manager->config().sceneQuality);
+    if (sqIdx >= 0) m_sceneQualityCombo->setCurrentIndex(sqIdx);
     int bIdx = m_batteryActionCombo->findData(m_manager->config().onBatteryAction);
     if (bIdx >= 0) m_batteryActionCombo->setCurrentIndex(bIdx);
     m_gpuCombo->setCurrentIndex(0);

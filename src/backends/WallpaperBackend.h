@@ -28,6 +28,7 @@ public:
     virtual void setMuted(bool muted) = 0;
     virtual void setScaleMode(ScaleMode mode) = 0;
     virtual void setFpsLimit(int fps) { Q_UNUSED(fps); }
+    virtual void setQualityPreset(const QString &preset) { Q_UNUSED(preset); }
     virtual void setPlaybackSpeed(double speed) { Q_UNUSED(speed); }
     virtual void setFlipHorizontal(bool flip) { Q_UNUSED(flip); }
     virtual void setInteractive(bool interactive) { Q_UNUSED(interactive); }

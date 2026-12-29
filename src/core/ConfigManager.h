@@ -75,6 +75,7 @@ struct AppConfig {
     QMap<QString, QJsonObject> wallpaperProperties; // itemKey -> user property overrides
     QString language = QStringLiteral("auto");
     QString qualityPreset = QStringLiteral("auto"); // auto, low, medium, high, ultra
+    QString sceneQuality = QStringLiteral("auto");  // auto (follow qualityPreset), low, medium, high, ultra
     QString preferredGpuPciId;                      // empty = Auto
     QString onBatteryAction = QStringLiteral("fps30"); // keep, pause, fps30
     QString onFullscreenAction = QStringLiteral("pause"); // keep, pause

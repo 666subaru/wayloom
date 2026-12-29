@@ -86,6 +86,7 @@ public:
     void setMuted(bool muted) override;
     void setScaleMode(ScaleMode mode) override;
     void setFpsLimit(int fps) override;
+    void setQualityPreset(const QString &preset) override;
     void setPlaybackSpeed(double speed) override;
     void setFlipHorizontal(bool flip) override;
     void setInteractive(bool interactive) override;
@@ -114,7 +115,8 @@ public:
                                              bool *usedDistributionOut = nullptr);
     static bool syncIsolatedWeConfig(const QString &steamWeDir,
                                      const QString &runtimeDir,
-                                     int fpsLimit);
+                                     int fpsLimit,
+                                     const QString &sceneQuality = QStringLiteral("high"));
     static quint32 findGamescopePipeWireNodeForPid(qint64 bridgePid);
 
 Q_SIGNALS:
@@ -205,6 +207,8 @@ private:
     QSize m_targetSize{1920, 1080};
     int m_fpsLimit = 60;
     int m_appliedFpsLimit = 0;
+    QString m_qualityPreset = QStringLiteral("high");
+    QString m_appliedQualityPreset;
     bool m_fpsDeferredWhilePaused = false;
     bool m_preserveCanvasOnRestart = false;
     int m_volume = 50;

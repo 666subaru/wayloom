@@ -90,15 +90,49 @@ int WallpaperManager::fpsForQualityPreset(const QString &preset) const {
     return m_hw.recommendedFps;
 }
 
+QString WallpaperManager::resolvedSceneQuality() const {
+    auto validQuality = [](const QString &q) -> QString {
+        const QString p = q.trimmed().toLower();
+        if (p == QLatin1String("low") || p == QLatin1String("medium") ||
+            p == QLatin1String("high") || p == QLatin1String("ultra")) {
+            return p;
+        }
+        return {};
+    };
+    if (const QString explicitQ = validQuality(m_config.sceneQuality); !explicitQ.isEmpty()) {
+        return explicitQ;
+    }
+    if (const QString presetQ = validQuality(m_config.qualityPreset); !presetQ.isEmpty()) {
+        return presetQ;
+    }
+    if (const QString hwQ = validQuality(m_hw.recommendedQuality); !hwQ.isEmpty()) {
+        return hwQ;
+    }
+    return QStringLiteral("high");
+}
+
 void WallpaperManager::applyQualityPreset(const QString &preset) {
     m_config.qualityPreset = preset;
     const int targetFps = fpsForQualityPreset(preset);
+    const QString sceneQual = resolvedSceneQuality();
     for (auto it = m_config.screens.begin(); it != m_config.screens.end(); ++it) {
         it.value().fpsLimit = targetFps;
     }
     for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it) {
         if (it.value().backend) {
             it.value().backend->setFpsLimit(it.value().fpsThrottled ? qMin(30, targetFps) : targetFps);
+            it.value().backend->setQualityPreset(sceneQual);
+        }
+    }
+    saveConfig();
+}
+
+void WallpaperManager::applySceneQuality(const QString &quality) {
+    m_config.sceneQuality = quality;
+    const QString resolved = resolvedSceneQuality();
+    for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it) {
+        if (it.value().backend) {
+            it.value().backend->setQualityPreset(resolved);
         }
     }
     saveConfig();
@@ -161,15 +195,18 @@ void WallpaperManager::restartActiveProtonSessions() {
 void WallpaperManager::applyAutoHardwarePreset() {
     m_hw = HardwareDetector::detect();
     m_config.qualityPreset = m_hw.recommendedQuality;
+    m_config.sceneQuality = QStringLiteral("auto");
     m_config.onBatteryAction = m_hw.recommendedPauseOnBattery ? QStringLiteral("fps30") : QStringLiteral("keep");
     m_config.preferredGpuPciId.clear(); // Auto prefer dGPU if present
 
+    const QString sceneQual = resolvedSceneQuality();
     for (auto it = m_config.screens.begin(); it != m_config.screens.end(); ++it) {
         it.value().fpsLimit = m_hw.recommendedFps;
     }
     for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it) {
         if (it.value().backend) {
             it.value().backend->setFpsLimit(it.value().fpsThrottled ? qMin(30, m_hw.recommendedFps) : m_hw.recommendedFps);
+            it.value().backend->setQualityPreset(sceneQual);
         }
     }
     saveConfig();
@@ -479,6 +516,7 @@ bool WallpaperManager::applySingleScreen(QScreen *screen,
     backend->setVolume(cfg.volume);
     backend->setMuted(forceMuted ? true : cfg.muted);
     backend->setFpsLimit(effectiveFps);
+    backend->setQualityPreset(resolvedSceneQuality());
     backend->setPlaybackSpeed(cfg.playbackSpeed);
     backend->setFlipHorizontal(cfg.flipHorizontal);
     backend->setInteractive(cfg.interactive);
@@ -754,6 +792,7 @@ void WallpaperManager::openWallpaperInWindow(const WallpaperItem &item, const Sc
     backend->setVolume(cfg.volume);
     backend->setMuted(cfg.muted);
     backend->setFpsLimit(cfg.fpsLimit);
+    backend->setQualityPreset(resolvedSceneQuality());
     backend->setPlaybackSpeed(cfg.playbackSpeed);
     backend->setFlipHorizontal(cfg.flipHorizontal);
     backend->setInteractive(true);

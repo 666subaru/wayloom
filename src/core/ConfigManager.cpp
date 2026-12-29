@@ -259,6 +259,7 @@ AppConfig ConfigManager::load() {
     cfg.cardSizeMode = qBound(0, root.value(QStringLiteral("cardSizeMode")).toInt(1), 2);
     cfg.language = root.value(QStringLiteral("language")).toString(QStringLiteral("auto"));
     cfg.qualityPreset = root.value(QStringLiteral("qualityPreset")).toString(QStringLiteral("auto"));
+    cfg.sceneQuality = root.value(QStringLiteral("sceneQuality")).toString(QStringLiteral("auto"));
     cfg.preferredGpuPciId = root.value(QStringLiteral("preferredGpuPciId")).toString();
     cfg.onBatteryAction = root.value(QStringLiteral("onBatteryAction")).toString(QStringLiteral("fps30"));
     cfg.onFullscreenAction = root.value(QStringLiteral("onFullscreenAction")).toString(QStringLiteral("pause"));
@@ -415,6 +416,7 @@ bool ConfigManager::save(const AppConfig &config) {
     root.insert(QStringLiteral("cardSizeMode"), config.cardSizeMode);
     root.insert(QStringLiteral("language"), config.language);
     root.insert(QStringLiteral("qualityPreset"), config.qualityPreset);
+    root.insert(QStringLiteral("sceneQuality"), config.sceneQuality);
     root.insert(QStringLiteral("preferredGpuPciId"), config.preferredGpuPciId);
     root.insert(QStringLiteral("onBatteryAction"), config.onBatteryAction);
     root.insert(QStringLiteral("onFullscreenAction"), config.onFullscreenAction);
