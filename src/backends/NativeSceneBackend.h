@@ -36,8 +36,10 @@ private:
     QTimer *m_fpsApplyTimer = nullptr;
     int m_volume = 0;
     bool m_muted = true;
+    bool m_paused = false;
     int m_fpsLimit = 60;
     int m_appliedFpsLimit = 0;
+    bool m_fpsDeferredWhilePaused = false;
     ScaleMode m_scaleMode = ScaleMode::Fill;
 };
 

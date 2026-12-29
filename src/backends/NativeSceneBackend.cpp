@@ -14,7 +14,7 @@ NativeSceneBackend::NativeSceneBackend(const QString &binaryPath, const QString 
     m_fpsApplyTimer->setSingleShot(true);
     m_fpsApplyTimer->setInterval(400);
     connect(m_fpsApplyTimer, &QTimer::timeout, this, [this]() {
-        if (m_process && m_currentItem.isValid() && m_fpsLimit != m_appliedFpsLimit) {
+        if (!m_paused && m_process && m_currentItem.isValid() && m_fpsLimit != m_appliedFpsLimit) {
             relaunch();
         }
     });
@@ -37,6 +37,7 @@ bool NativeSceneBackend::start(const WallpaperItem &item, const QSize &targetSiz
 }
 
 void NativeSceneBackend::relaunch() {
+    m_fpsDeferredWhilePaused = false;
     stop();
     if (!m_currentItem.isValid()) {
         return;
@@ -70,6 +71,9 @@ void NativeSceneBackend::relaunch() {
         Q_EMIT errorOccurred(QStringLiteral("Failed to launch linux-wallpaperengine: ") + m_process->errorString());
         return;
     }
+    if (m_paused && m_process->processId() > 0) {
+        ::kill(static_cast<pid_t>(m_process->processId()), SIGSTOP);
+    }
     Q_EMIT statusMessage(QStringLiteral("Running native scene via linux-wallpaperengine: ") + m_currentItem.title);
 }
 
@@ -79,6 +83,9 @@ void NativeSceneBackend::stop() {
     }
     if (m_process) {
         if (m_process->state() != QProcess::NotRunning) {
+            if (m_process->processId() > 0) {
+                ::kill(static_cast<pid_t>(m_process->processId()), SIGCONT);
+            }
             m_process->terminate();
             if (!m_process->waitForFinished(1500)) {
                 m_process->kill();
@@ -91,8 +98,31 @@ void NativeSceneBackend::stop() {
 }
 
 void NativeSceneBackend::setPaused(bool paused) {
+    if (m_paused == paused) {
+        return;
+    }
+    m_paused = paused;
+    if (paused) {
+        if (m_fpsApplyTimer && m_fpsApplyTimer->isActive()) {
+            m_fpsApplyTimer->stop();
+            if (m_fpsLimit != m_appliedFpsLimit) {
+                m_fpsDeferredWhilePaused = true;
+            }
+        }
+        if (m_process && m_process->processId() > 0) {
+            ::kill(static_cast<pid_t>(m_process->processId()), SIGSTOP);
+        }
+        return;
+    }
+
+    if (m_process && m_currentItem.isValid() && m_fpsLimit != m_appliedFpsLimit) {
+        m_fpsDeferredWhilePaused = false;
+        relaunch();
+        return;
+    }
+    m_fpsDeferredWhilePaused = false;
     if (m_process && m_process->processId() > 0) {
-        ::kill(static_cast<pid_t>(m_process->processId()), paused ? SIGSTOP : SIGCONT);
+        ::kill(static_cast<pid_t>(m_process->processId()), SIGCONT);
     }
 }
 
@@ -115,6 +145,13 @@ void NativeSceneBackend::setFpsLimit(int fps) {
     }
     m_fpsLimit = clamped;
     if (m_process && m_currentItem.isValid()) {
+        if (m_paused) {
+            if (m_fpsApplyTimer) {
+                m_fpsApplyTimer->stop();
+            }
+            m_fpsDeferredWhilePaused = (m_fpsLimit != m_appliedFpsLimit);
+            return;
+        }
         if (m_fpsLimit != m_appliedFpsLimit) {
             m_fpsApplyTimer->start();
         } else {
