@@ -708,22 +708,74 @@ int compareDotVersions(const QString &a, const QString &b) {
     return 0;
 }
 
-bool shouldSkipShadowEntry(const QString &name, int depth) {
+bool shouldSkipShadowEntry(const QString &parentRel, const QString &name) {
     const QString lower = name.toLower();
-    if (lower.endsWith(QStringLiteral(".mdmp")) || lower.endsWith(QStringLiteral(".dxvk-cache"))) {
+    if (lower.endsWith(QStringLiteral(".mdmp")) ||
+        lower.endsWith(QStringLiteral(".dxvk-cache")) ||
+        lower.startsWith(QStringLiteral("blobs"))) {
         return true;
     }
-    if (depth == 0) {
+    if (parentRel.isEmpty()) {
         return lower == QLatin1String("config.json") ||
                lower == QLatin1String("config_backups") ||
                lower == QLatin1String("log.txt") ||
+               lower == QLatin1String("crash.txt") ||
                lower == QLatin1String("distribution");
     }
-    if (depth == 1) {
-        return lower == QLatin1String("playliststatetime.bin") ||
+    if (parentRel.compare(QLatin1String("bin"), Qt::CaseInsensitive) == 0) {
+        return lower == QLatin1String("playliststate.bin") ||
+               lower == QLatin1String("playliststatetime.bin") ||
                lower == QLatin1String("workshopcache.json");
     }
+    if (parentRel.compare(QLatin1String("projects"), Qt::CaseInsensitive) == 0) {
+        return lower == QLatin1String("myprojects");
+    }
+    if (parentRel.compare(QLatin1String("ui"), Qt::CaseInsensitive) == 0) {
+        return lower == QLatin1String("uicache") ||
+               lower == QLatin1String("thumbnails");
+    }
     return false;
+}
+
+QString computeRuntimeStamp(const QString &steamWeDir,
+                            const QString &exeName,
+                            bool useDist,
+                            const QString &rootVer,
+                            const QString &distVer) {
+    static constexpr int kLayoutVersion = 2;
+    auto statSig = [](const QString &p) -> QString {
+        struct stat st {};
+        if (::lstat(p.toUtf8().constData(), &st) != 0) {
+            return QStringLiteral("-");
+        }
+        return QStringLiteral("%1:%2:%3")
+            .arg(static_cast<qint64>(st.st_size))
+            .arg(static_cast<qint64>(st.st_mtim.tv_sec))
+            .arg(static_cast<qint64>(st.st_mtim.tv_nsec));
+    };
+    const QString distDir = steamWeDir + QStringLiteral("/distribution");
+    const QStringList parts = {
+        QStringLiteral("v=%1").arg(kLayoutVersion),
+        QStringLiteral("dir=%1").arg(steamWeDir),
+        QStringLiteral("exe=%1").arg(exeName),
+        QStringLiteral("dist=%1").arg(useDist ? 1 : 0),
+        QStringLiteral("rver=%1").arg(rootVer),
+        QStringLiteral("dver=%1").arg(distVer),
+        QStringLiteral("root=%1").arg(statSig(steamWeDir)),
+        QStringLiteral("rexe=%1").arg(statSig(steamWeDir + QLatin1Char('/') + exeName)),
+        QStringLiteral("dexe=%1").arg(statSig(distDir + QLatin1Char('/') + exeName)),
+        QStringLiteral("assets=%1").arg(statSig(steamWeDir + QStringLiteral("/assets"))),
+        QStringLiteral("shaders=%1").arg(statSig(steamWeDir + QStringLiteral("/assets/shaders"))),
+        QStringLiteral("bin=%1").arg(statSig(steamWeDir + QStringLiteral("/bin"))),
+        QStringLiteral("dbin=%1").arg(statSig(distDir + QStringLiteral("/bin"))),
+        QStringLiteral("proj=%1").arg(statSig(steamWeDir + QStringLiteral("/projects/defaultprojects"))),
+    };
+    return parts.join(QLatin1Char('\n')) + QLatin1Char('\n');
+}
+
+bool isRealDirectory(const QString &path) {
+    struct stat st {};
+    return ::lstat(path.toUtf8().constData(), &st) == 0 && S_ISDIR(st.st_mode);
 }
 
 bool ensureSymlinkTarget(const QString &linkPath, const QString &targetPath) {
@@ -750,7 +802,17 @@ bool ensureSymlinkTarget(const QString &linkPath, const QString &targetPath) {
 bool syncRuntimeOverlayDir(const QString &baseDir,
                            const QString &overlayDir,
                            const QString &outDir,
+                           const QString &relPrefix,
                            int depth) {
+    // If migrating from an older symlinked directory (e.g. we-runtime/assets -> steam/assets),
+    // unlink the symlink first so mkpath creates a real isolated directory.
+    {
+        struct stat outSt {};
+        const QByteArray outBytes = outDir.toUtf8();
+        if (::lstat(outBytes.constData(), &outSt) == 0 && S_ISLNK(outSt.st_mode)) {
+            ::unlink(outBytes.constData());
+        }
+    }
     if (!QDir().mkpath(outDir)) {
         return false;
     }
@@ -760,15 +822,17 @@ bool syncRuntimeOverlayDir(const QString &baseDir,
 
     QSet<QString> names;
     const QDir::Filters listFlags = QDir::AllEntries | QDir::NoDotAndDotDot | QDir::Hidden;
-    for (const QString &e : QDir(baseDir).entryList(listFlags)) {
-        if (!shouldSkipShadowEntry(e, depth)) {
-            names.insert(e);
+    if (!baseDir.isEmpty() && QFileInfo(baseDir).isDir()) {
+        for (const QString &e : QDir(baseDir).entryList(listFlags)) {
+            if (!shouldSkipShadowEntry(relPrefix, e)) {
+                names.insert(e);
+            }
         }
     }
     const bool hasOverlayDir = !overlayDir.isEmpty() && QFileInfo(overlayDir).isDir();
     if (hasOverlayDir) {
         for (const QString &e : QDir(overlayDir).entryList(listFlags)) {
-            if (!shouldSkipShadowEntry(e, depth)) {
+            if (!shouldSkipShadowEntry(relPrefix, e)) {
                 names.insert(e);
             }
         }
@@ -782,27 +846,28 @@ bool syncRuntimeOverlayDir(const QString &baseDir,
     }
 
     for (const QString &name : names) {
-        const QString basePath = baseDir + QLatin1Char('/') + name;
+        const QString basePath = baseDir.isEmpty() ? QString() : (baseDir + QLatin1Char('/') + name);
         const QString overlayPath = hasOverlayDir ? (overlayDir + QLatin1Char('/') + name) : QString();
         const QString outPath = outDir + QLatin1Char('/') + name;
+        const QString childRel = relPrefix.isEmpty() ? name : (relPrefix + QLatin1Char('/') + name);
 
         const QFileInfo baseFi(basePath);
         const QFileInfo overlayFi(overlayPath);
-        const bool baseExists = baseFi.exists() || baseFi.isSymLink();
+        const bool baseExists = !basePath.isEmpty() && (baseFi.exists() || baseFi.isSymLink());
         const bool overlayExists = hasOverlayDir && (overlayFi.exists() || overlayFi.isSymLink());
+        const bool baseIsRealDir = baseExists && baseFi.isDir() && !baseFi.isSymLink();
+        const bool overlayIsRealDir = overlayExists && overlayFi.isDir() && !overlayFi.isSymLink();
 
-        if (baseExists && overlayExists &&
-            baseFi.isDir() && !baseFi.isSymLink() &&
-            overlayFi.isDir() && !overlayFi.isSymLink() &&
-            depth < 3) {
-            struct stat st {};
-            if (::lstat(outPath.toUtf8().constData(), &st) == 0 && S_ISLNK(st.st_mode)) {
-                ::unlink(outPath.toUtf8().constData());
-            }
-            if (!syncRuntimeOverlayDir(basePath, overlayPath, outPath, depth + 1)) {
+        // Materialize EVERY real directory inside we-runtime/ (zero directory symlinks pointing
+        // into Steam's wallpaper_engine/), so Wallpaper Engine can never create shader blobs,
+        // caches, logs, or dumps inside Steam's directory. Only read-only files are symlinked.
+        if ((baseIsRealDir || overlayIsRealDir) && depth < 16) {
+            const QString nextBase = baseIsRealDir ? basePath : QString();
+            const QString nextOverlay = overlayIsRealDir ? overlayPath : QString();
+            if (!syncRuntimeOverlayDir(nextBase, nextOverlay, outPath, childRel, depth + 1)) {
                 return false;
             }
-        } else {
+        } else if (baseExists || overlayExists) {
             const QString target = overlayExists ? overlayPath : basePath;
             if (!ensureSymlinkTarget(outPath, target)) {
                 return false;
@@ -880,8 +945,28 @@ QString ProtonBridgeBackend::prepareIsolatedRuntimeDir(const QString &steamWeExe
     }
 
     const QString runtimeDir = compatDir + QStringLiteral("/we-runtime");
-    if (!syncRuntimeOverlayDir(steamWeDir, useDist ? distDir : QString(), runtimeDir, 0)) {
-        return steamWeExe;
+    const QString stagedExe = runtimeDir + QLatin1Char('/') + exeName;
+    const QString stampPath = runtimeDir + QStringLiteral("/.wayloom-runtime-stamp");
+    const QString expectedStamp = computeRuntimeStamp(steamWeDir, exeName, useDist, rootVer, distVer);
+
+    bool needSync = true;
+    {
+        QFile sf(stampPath);
+        if (sf.open(QIODevice::ReadOnly) &&
+            QString::fromUtf8(sf.readAll()) == expectedStamp &&
+            QFileInfo::exists(stagedExe) &&
+            isRealDirectory(runtimeDir + QStringLiteral("/assets")) &&
+            isRealDirectory(runtimeDir + QStringLiteral("/assets/shaders")) &&
+            isRealDirectory(runtimeDir + QStringLiteral("/bin"))) {
+            needSync = false;
+        }
+    }
+
+    if (needSync) {
+        if (!syncRuntimeOverlayDir(steamWeDir, useDist ? distDir : QString(), runtimeDir, QString(), 0)) {
+            return steamWeExe;
+        }
+        writeRegularFileAtomic(stampPath, expectedStamp.toUtf8());
     }
 
     // Seed isolated config.json from Steam's read-only config.json if missing (never symlink!)
@@ -895,7 +980,6 @@ QString ProtonBridgeBackend::prepareIsolatedRuntimeDir(const QString &steamWeExe
         }
     }
 
-    const QString stagedExe = runtimeDir + QLatin1Char('/') + exeName;
     if (!QFileInfo::exists(stagedExe)) {
         return steamWeExe;
     }
@@ -1510,9 +1594,27 @@ bool ProtonBridgeBackend::launchWithCurrentStrategy(bool appendLogFile, bool pre
     m_deferredPauseScheduled = false;
     m_launchClock.start();
 
-    const QString linuxTarget = !m_currentItem.projectJsonPath.isEmpty()
+    QString linuxTarget = !m_currentItem.projectJsonPath.isEmpty()
         ? m_currentItem.projectJsonPath
         : m_currentItem.filePath;
+    // Remap built-in default preset wallpapers under Steam's wallpaper_engine/ into the isolated
+    // we-runtime/ mirror so compiled shader blobs stay out of Steam's directory.
+    if (weDir != steamWeDir) {
+        const QString canonicalSteamWeDir = QFileInfo(steamWeDir).canonicalFilePath();
+        QString relUnderWe;
+        if (linuxTarget.startsWith(steamWeDir + QLatin1Char('/'))) {
+            relUnderWe = linuxTarget.mid(steamWeDir.size());
+        } else if (!canonicalSteamWeDir.isEmpty() &&
+                   linuxTarget.startsWith(canonicalSteamWeDir + QLatin1Char('/'))) {
+            relUnderWe = linuxTarget.mid(canonicalSteamWeDir.size());
+        }
+        if (!relUnderWe.isEmpty()) {
+            const QString remapped = weDir + relUnderWe;
+            if (QFileInfo::exists(remapped)) {
+                linuxTarget = remapped;
+            }
+        }
+    }
     m_currentTargetFile = ProtonFinder::toWinePath(linuxTarget);
 
     if (!preserveCanvasFrame) {
