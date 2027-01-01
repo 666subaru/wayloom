@@ -4,11 +4,13 @@
 
 #include <QCoreApplication>
 #include <QFile>
+#include <QHash>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QRegularExpression>
 #include <QStandardPaths>
+#include <QVector>
 
 namespace wayloom {
 
@@ -58,7 +60,7 @@ AudioActivityMonitor::AudioActivityMonitor(QObject *parent)
     , m_pollTimer(new QTimer(this))
     , m_pwDumpPath(QStandardPaths::findExecutable(QStringLiteral("pw-dump")))
     , m_pactlPath(QStandardPaths::findExecutable(QStringLiteral("pactl"))) {
-    m_pollTimer->setInterval(1000);
+    m_pollTimer->setInterval(1500);
     connect(m_pollTimer, &QTimer::timeout, this, &AudioActivityMonitor::pollNow);
 }
 
@@ -88,12 +90,16 @@ void AudioActivityMonitor::setEnabled(bool enabled) {
     if (!m_enabled) {
         m_pollTimer->stop();
         if (m_probeProc) {
-            m_probeProc->disconnect(this);
-            if (m_probeProc->state() != QProcess::NotRunning) {
-                m_probeProc->kill();
-            }
-            m_probeProc->deleteLater();
+            QProcess *old = m_probeProc;
             m_probeProc = nullptr;
+            old->disconnect(this);
+            if (old->state() != QProcess::NotRunning) {
+                connect(old, &QProcess::finished, old, &QObject::deleteLater);
+                connect(old, &QProcess::errorOccurred, old, &QObject::deleteLater);
+                old->kill();
+            } else {
+                old->deleteLater();
+            }
         }
         if (m_otherAudioPlaying) {
             m_otherAudioPlaying = false;
@@ -161,7 +167,9 @@ void AudioActivityMonitor::pollNow() {
     });
 
     if (usePwDump) {
-        proc->start(m_pwDumpPath, {QStringLiteral("Node")});
+        // Full pw-dump includes Nodes, Links, and Metadata (default.audio.sink) so we can
+        // ignore virtual-microphone / off-sink streams (e.g. pacat -> urdp_tablet_mic_in).
+        proc->start(m_pwDumpPath, {});
     } else {
         proc->start(m_pactlPath, {QStringLiteral("list"), QStringLiteral("sink-inputs")});
     }
@@ -178,7 +186,7 @@ void AudioActivityMonitor::handleSampleResult(bool detectedNow) {
             Q_EMIT otherAudioPlayingChanged(true);
         }
     } else if (m_otherAudioPlaying) {
-        // Require 2 consecutive silent polls (~2s) before unmuting so track gaps
+        // Require 2 consecutive silent polls (~3s) before unmuting so track gaps
         // in music players (Spotify/YouTube) don't briefly leak wallpaper audio.
         ++m_silentStreak;
         if (m_silentStreak >= 2) {
@@ -236,30 +244,106 @@ bool AudioActivityMonitor::detectExternalAudioFromPwDump(
         return false;
     }
 
+    auto extractMetaSinkName = [](const QJsonValue &val) -> QString {
+        if (val.isObject()) {
+            return val.toObject().value(QStringLiteral("name")).toString().trimmed();
+        }
+        if (val.isString()) {
+            const QString raw = val.toString().trimmed();
+            if (raw.startsWith(QLatin1Char('{'))) {
+                const QJsonDocument inner = QJsonDocument::fromJson(raw.toUtf8());
+                if (inner.isObject()) {
+                    return inner.object().value(QStringLiteral("name")).toString().trimmed();
+                }
+            }
+            return raw;
+        }
+        return {};
+    };
+
+    struct StreamInfo {
+        int id = 0;
+        bool running = false;
+        bool mutedOrSilent = false;
+        bool ignoredRole = false;
+        bool isOwn = false;
+        QString targetObject;
+    };
+
+    QString defaultSinkName;
+    QString configuredDefaultSinkName;
+    QHash<int, QString> sinkNameById;
+    QHash<QString, int> sinkIdByName;
+    QHash<QString, int> sinkIdBySerial;
+    QHash<int, QSet<int>> linkedInputNodes;
+    QVector<StreamInfo> streams;
+
     for (const QJsonValue &val : doc.array()) {
         if (!val.isObject()) {
             continue;
         }
         const QJsonObject obj = val.toObject();
-        if (obj.value(QStringLiteral("type")).toString() != QLatin1String("PipeWire:Interface:Node")) {
-            continue;
-        }
-        const QJsonObject info = obj.value(QStringLiteral("info")).toObject();
-        if (info.value(QStringLiteral("state")).toString() != QLatin1String("running")) {
+        const QString type = obj.value(QStringLiteral("type")).toString();
+
+        if (type == QLatin1String("PipeWire:Interface:Metadata")) {
+            for (const QJsonValue &mv : obj.value(QStringLiteral("metadata")).toArray()) {
+                if (!mv.isObject()) continue;
+                const QJsonObject mo = mv.toObject();
+                const QString key = mo.value(QStringLiteral("key")).toString();
+                if (key == QLatin1String("default.audio.sink")) {
+                    const QString name = extractMetaSinkName(mo.value(QStringLiteral("value")));
+                    if (!name.isEmpty()) defaultSinkName = name;
+                } else if (key == QLatin1String("default.configured.audio.sink")) {
+                    const QString name = extractMetaSinkName(mo.value(QStringLiteral("value")));
+                    if (!name.isEmpty()) configuredDefaultSinkName = name;
+                }
+            }
             continue;
         }
 
+        if (type == QLatin1String("PipeWire:Interface:Link")) {
+            const QJsonObject info = obj.value(QStringLiteral("info")).toObject();
+            const int outNode = info.value(QStringLiteral("output-node-id")).toInt(0);
+            const int inNode = info.value(QStringLiteral("input-node-id")).toInt(0);
+            if (outNode > 0 && inNode > 0) {
+                linkedInputNodes[outNode].insert(inNode);
+            }
+            continue;
+        }
+
+        if (type != QLatin1String("PipeWire:Interface:Node")) {
+            continue;
+        }
+
+        const int nodeId = obj.value(QStringLiteral("id")).toInt(0);
+        const QJsonObject info = obj.value(QStringLiteral("info")).toObject();
         const QJsonObject props = info.value(QStringLiteral("props")).toObject();
         const QString mediaClass = props.value(QStringLiteral("media.class")).toString();
+
+        if (mediaClass.contains(QStringLiteral("Audio/Sink"), Qt::CaseInsensitive) ||
+            mediaClass.contains(QStringLiteral("Audio/Duplex"), Qt::CaseInsensitive)) {
+            const QString name = props.value(QStringLiteral("node.name")).toString().trimmed();
+            if (nodeId > 0 && !name.isEmpty()) {
+                sinkNameById.insert(nodeId, name);
+                sinkIdByName.insert(name, nodeId);
+                const QString serial = props.value(QStringLiteral("object.serial")).toVariant().toString().trimmed();
+                if (!serial.isEmpty()) {
+                    sinkIdBySerial.insert(serial, nodeId);
+                }
+            }
+            continue;
+        }
+
         if (!mediaClass.contains(QStringLiteral("Stream/Output/Audio"), Qt::CaseInsensitive)) {
             continue;
         }
-        if (isIgnoredMediaRole(props.value(QStringLiteral("media.role")).toString())) {
-            continue;
-        }
 
-        // Skip muted or zero-volume streams
-        bool mutedOrSilent = false;
+        StreamInfo st;
+        st.id = nodeId;
+        st.running = (info.value(QStringLiteral("state")).toString() == QLatin1String("running"));
+        st.ignoredRole = isIgnoredMediaRole(props.value(QStringLiteral("media.role")).toString());
+        st.targetObject = props.value(QStringLiteral("target.object")).toVariant().toString().trimmed();
+
         const QJsonArray paramProps = info.value(QStringLiteral("params")).toObject()
                                           .value(QStringLiteral("Props")).toArray();
         for (const QJsonValue &pv : paramProps) {
@@ -269,7 +353,7 @@ bool AudioActivityMonitor::detectExternalAudioFromPwDump(
             const QJsonObject po = pv.toObject();
             if (po.value(QStringLiteral("mute")).toBool(false) ||
                 po.value(QStringLiteral("softMute")).toBool(false)) {
-                mutedOrSilent = true;
+                st.mutedOrSilent = true;
                 break;
             }
             const QJsonArray chVols = po.value(QStringLiteral("channelVolumes")).toArray();
@@ -282,24 +366,89 @@ bool AudioActivityMonitor::detectExternalAudioFromPwDump(
                     }
                 }
                 if (!anyNonZero) {
-                    mutedOrSilent = true;
+                    st.mutedOrSilent = true;
                     break;
                 }
             } else if (po.contains(QStringLiteral("volume")) && po.value(QStringLiteral("volume")).toDouble(1.0) <= 0.0001) {
-                mutedOrSilent = true;
+                st.mutedOrSilent = true;
                 break;
             }
-        }
-        if (mutedOrSilent) {
-            continue;
         }
 
         const qint64 pid = props.value(QStringLiteral("application.process.id")).toVariant().toLongLong();
         const QString appName = props.value(QStringLiteral("application.name")).toString();
         const QString nodeName = props.value(QStringLiteral("node.name")).toString();
         const QString binary = props.value(QStringLiteral("application.process.binary")).toString();
-        if (isOwnAudioStream(pid, appName, nodeName, binary, selfPid, excludedPids, isDescendantOfSelf)) {
+        st.isOwn = isOwnAudioStream(pid, appName, nodeName, binary, selfPid, excludedPids, isDescendantOfSelf);
+        streams.append(std::move(st));
+    }
+
+    auto resolveSinkId = [&](const QString &target) -> int {
+        if (target.isEmpty()) return 0;
+        if (sinkIdByName.contains(target)) return sinkIdByName.value(target);
+        if (sinkIdBySerial.contains(target)) return sinkIdBySerial.value(target);
+        bool ok = false;
+        const int asId = target.toInt(&ok);
+        if (ok && sinkNameById.contains(asId)) return asId;
+        return 0;
+    };
+
+    // Relevant sinks = system default playback sink + any sink currently receiving Wayloom's own audio.
+    // Streams routed exclusively to unrelated sinks (e.g. virtual microphones like urdp_tablet_mic_in,
+    // DroidCam/OBS mic null-sinks, or EasyEffects internal hardware output) will not falsely mute wallpapers.
+    QSet<int> relevantSinkIds;
+    const QString effectiveDefaultSink = !defaultSinkName.isEmpty() ? defaultSinkName : configuredDefaultSinkName;
+    if (!effectiveDefaultSink.isEmpty()) {
+        const int defId = sinkIdByName.value(effectiveDefaultSink, 0);
+        if (defId > 0) {
+            relevantSinkIds.insert(defId);
+        }
+    }
+    for (const StreamInfo &st : streams) {
+        if (!st.isOwn) continue;
+        for (int inId : linkedInputNodes.value(st.id)) {
+            if (sinkNameById.contains(inId)) {
+                relevantSinkIds.insert(inId);
+            }
+        }
+        const int tId = resolveSinkId(st.targetObject);
+        if (tId > 0) {
+            relevantSinkIds.insert(tId);
+        }
+    }
+
+    for (const StreamInfo &st : streams) {
+        if (st.isOwn || !st.running || st.mutedOrSilent || st.ignoredRole) {
             continue;
+        }
+
+        if (!relevantSinkIds.isEmpty()) {
+            QSet<int> streamSinks;
+            for (int inId : linkedInputNodes.value(st.id)) {
+                if (sinkNameById.contains(inId)) {
+                    streamSinks.insert(inId);
+                }
+            }
+            if (!streamSinks.isEmpty()) {
+                bool onRelevantSink = false;
+                for (int sid : streamSinks) {
+                    if (relevantSinkIds.contains(sid)) {
+                        onRelevantSink = true;
+                        break;
+                    }
+                }
+                if (!onRelevantSink) {
+                    continue;
+                }
+            } else if (!st.targetObject.isEmpty()) {
+                const int targetSid = resolveSinkId(st.targetObject);
+                if (targetSid > 0 && !relevantSinkIds.contains(targetSid)) {
+                    continue;
+                }
+                if (targetSid == 0 && !effectiveDefaultSink.isEmpty() && st.targetObject != effectiveDefaultSink) {
+                    continue;
+                }
+            }
         }
 
         return true;
@@ -317,12 +466,13 @@ bool AudioActivityMonitor::detectExternalAudioFromPactl(
         return false;
     }
 
-    static const QRegularExpression sinkRe(QStringLiteral(R"re(^Sink Input #(\d+))re"));
+    static const QRegularExpression sinkInputRe(QStringLiteral(R"re(^Sink Input #(\d+))re"));
     static const QRegularExpression propRe(QStringLiteral(R"re(^\s*([a-zA-Z0-9._-]+)\s*=\s*"([^"]*)")re"));
     static const QRegularExpression pctRe(QStringLiteral(R"re((\d+)%)re"));
 
     struct Block {
         bool valid = false;
+        int sinkId = -1;
         bool corked = false;
         bool muted = false;
         bool hasVolume = false;
@@ -334,27 +484,12 @@ bool AudioActivityMonitor::detectExternalAudioFromPactl(
         QString role;
     };
 
-    auto evalBlock = [&](const Block &b) -> bool {
-        if (!b.valid || b.corked || b.muted) {
-            return false;
-        }
-        if (b.hasVolume && !b.anyNonZeroVol) {
-            return false;
-        }
-        if (isIgnoredMediaRole(b.role)) {
-            return false;
-        }
-        if (isOwnAudioStream(b.pid, b.appName, b.nodeName, b.binary, selfPid, excludedPids, isDescendantOfSelf)) {
-            return false;
-        }
-        return true;
-    };
-
+    QVector<Block> blocks;
     Block cur;
     for (const QString &line : pactlText.split(QLatin1Char('\n'))) {
-        if (sinkRe.match(line).hasMatch()) {
-            if (evalBlock(cur)) {
-                return true;
+        if (sinkInputRe.match(line).hasMatch()) {
+            if (cur.valid) {
+                blocks.append(cur);
             }
             cur = Block{};
             cur.valid = true;
@@ -364,7 +499,11 @@ bool AudioActivityMonitor::detectExternalAudioFromPactl(
             continue;
         }
         const QString trimmed = line.trimmed();
-        if (trimmed.startsWith(QLatin1String("Corked:"))) {
+        if (trimmed.startsWith(QLatin1String("Sink:"))) {
+            bool ok = false;
+            const int sid = trimmed.mid(5).trimmed().toInt(&ok);
+            if (ok) cur.sinkId = sid;
+        } else if (trimmed.startsWith(QLatin1String("Corked:"))) {
             cur.corked = trimmed.mid(7).trimmed().compare(QStringLiteral("yes"), Qt::CaseInsensitive) == 0;
         } else if (trimmed.startsWith(QLatin1String("Mute:"))) {
             cur.muted = trimmed.mid(5).trimmed().compare(QStringLiteral("yes"), Qt::CaseInsensitive) == 0;
@@ -396,8 +535,37 @@ bool AudioActivityMonitor::detectExternalAudioFromPactl(
             }
         }
     }
+    if (cur.valid) {
+        blocks.append(cur);
+    }
 
-    return evalBlock(cur);
+    QSet<int> ownSinkIds;
+    for (const Block &b : blocks) {
+        if (b.sinkId >= 0 && isOwnAudioStream(b.pid, b.appName, b.nodeName, b.binary, selfPid, excludedPids, isDescendantOfSelf)) {
+            ownSinkIds.insert(b.sinkId);
+        }
+    }
+
+    for (const Block &b : blocks) {
+        if (b.corked || b.muted) {
+            continue;
+        }
+        if (b.hasVolume && !b.anyNonZeroVol) {
+            continue;
+        }
+        if (isIgnoredMediaRole(b.role)) {
+            continue;
+        }
+        if (isOwnAudioStream(b.pid, b.appName, b.nodeName, b.binary, selfPid, excludedPids, isDescendantOfSelf)) {
+            continue;
+        }
+        if (!ownSinkIds.isEmpty() && b.sinkId >= 0 && !ownSinkIds.contains(b.sinkId)) {
+            continue;
+        }
+        return true;
+    }
+
+    return false;
 }
 
 } // namespace wayloom
