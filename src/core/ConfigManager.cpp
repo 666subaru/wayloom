@@ -263,6 +263,7 @@ AppConfig ConfigManager::load() {
     cfg.preferredGpuPciId = root.value(QStringLiteral("preferredGpuPciId")).toString();
     cfg.onBatteryAction = root.value(QStringLiteral("onBatteryAction")).toString(QStringLiteral("fps30"));
     cfg.onFullscreenAction = root.value(QStringLiteral("onFullscreenAction")).toString(QStringLiteral("pause"));
+    cfg.muteOnOtherAudio = root.value(QStringLiteral("muteOnOtherAudio")).toBool(true);
     cfg.preferredProton = root.value(QStringLiteral("preferredProton")).toString();
     cfg.useHeadlessGamescope = root.value(QStringLiteral("useHeadlessGamescope")).toBool(true);
     cfg.minimizeToTray = root.value(QStringLiteral("minimizeToTray")).toBool(true);
@@ -420,6 +421,7 @@ bool ConfigManager::save(const AppConfig &config) {
     root.insert(QStringLiteral("preferredGpuPciId"), config.preferredGpuPciId);
     root.insert(QStringLiteral("onBatteryAction"), config.onBatteryAction);
     root.insert(QStringLiteral("onFullscreenAction"), config.onFullscreenAction);
+    root.insert(QStringLiteral("muteOnOtherAudio"), config.muteOnOtherAudio);
     root.insert(QStringLiteral("preferredProton"), config.preferredProton);
     root.insert(QStringLiteral("useHeadlessGamescope"), config.useHeadlessGamescope);
     root.insert(QStringLiteral("minimizeToTray"), config.minimizeToTray);

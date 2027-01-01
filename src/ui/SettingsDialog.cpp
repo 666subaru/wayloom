@@ -162,6 +162,10 @@ SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
     perfForm->addRow(L("set.pause_fullscreen"), m_fullscreenActionCombo);
     perfLayout->addLayout(perfForm);
 
+    m_muteOtherAudioCheck = new QCheckBox(L("set.mute_other_audio"), perfTab);
+    m_muteOtherAudioCheck->setChecked(m_manager->config().muteOnOtherAudio);
+    perfLayout->addWidget(m_muteOtherAudioCheck);
+
     QStringList gpuLines;
     for (const auto &g : hw.gpus) {
         const QString cleanName = g.displayName.isEmpty() ? g.name : g.displayName;
@@ -513,12 +517,14 @@ SettingsDialog::SettingsDialog(WallpaperManager *manager, QWidget *parent)
         m_manager->config().preferredGpuPciId = m_gpuCombo->currentData().toString();
         m_manager->config().onBatteryAction = m_batteryActionCombo->currentData().toString();
         m_manager->config().onFullscreenAction = m_fullscreenActionCombo->currentData().toString();
+        m_manager->config().muteOnOtherAudio = m_muteOtherAudioCheck->isChecked();
         m_manager->config().language = m_languageCombo->currentData().toString();
         m_manager->config().autostart = m_autostartCheck->isChecked();
         m_manager->config().minimizeToTray = m_trayCheck->isChecked();
         m_manager->config().preferredProton = m_protonCombo->currentData().toString();
         m_manager->config().useHeadlessGamescope = m_headlessGamescopeCheck->isChecked();
         m_manager->saveConfig();
+        m_manager->reapplyPowerPolicy();
         ConfigManager::syncAutostartDesktopFile(m_manager->config().autostart);
 
         if (m_manager->config().qualityPreset != prevQuality) {

@@ -45,6 +45,8 @@ add_executable(wayloom
     src/core/HotkeyManager.cpp
     src/core/FullscreenMonitor.h
     src/core/FullscreenMonitor.cpp
+    src/core/AudioActivityMonitor.h
+    src/core/AudioActivityMonitor.cpp
     src/core/HostEnv.h
     src/core/HardwareDetector.h
     src/core/HardwareDetector.cpp

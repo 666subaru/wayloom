@@ -37,6 +37,7 @@ private:
     QComboBox *m_gpuCombo = nullptr;
     QComboBox *m_batteryActionCombo = nullptr;
     QComboBox *m_fullscreenActionCombo = nullptr;
+    QCheckBox *m_muteOtherAudioCheck = nullptr;
     QLabel *m_hwSummaryLabel = nullptr;
 
     // General

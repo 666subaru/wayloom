@@ -25,9 +25,11 @@ public:
     void setMuted(bool muted) override;
     void setScaleMode(ScaleMode mode) override;
     void setFpsLimit(int fps) override;
+    QVector<qint64> ownedAudioPids() const override;
 
 private:
     void relaunch();
+    void applyProcessAudioMute(bool mute);
 
     QString m_binaryPath;
     QString m_screenName;

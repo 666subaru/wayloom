@@ -79,6 +79,7 @@ struct AppConfig {
     QString preferredGpuPciId;                      // empty = Auto
     QString onBatteryAction = QStringLiteral("fps30"); // keep, pause, fps30
     QString onFullscreenAction = QStringLiteral("pause"); // keep, pause
+    bool muteOnOtherAudio = true; // Mute wallpaper audio when another app plays audio/music
     QString preferredProton;
     bool useHeadlessGamescope = true;
     bool minimizeToTray = true;

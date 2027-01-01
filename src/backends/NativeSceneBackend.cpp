@@ -2,6 +2,10 @@
 #include "core/HostEnv.h"
 
 #include <QFileInfo>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
+#include <QStandardPaths>
 #include <csignal>
 
 namespace wayloom {
@@ -131,7 +135,67 @@ void NativeSceneBackend::setVolume(int volume) {
 }
 
 void NativeSceneBackend::setMuted(bool muted) {
+    if (m_muted == muted) {
+        return;
+    }
     m_muted = muted;
+    applyProcessAudioMute(muted);
+}
+
+QVector<qint64> NativeSceneBackend::ownedAudioPids() const {
+    if (m_process && m_process->state() != QProcess::NotRunning && m_process->processId() > 0) {
+        return {m_process->processId()};
+    }
+    return {};
+}
+
+void NativeSceneBackend::applyProcessAudioMute(bool mute) {
+    if (!m_process || m_process->state() == QProcess::NotRunning || m_process->processId() <= 0) {
+        return;
+    }
+    const QString pidStr = QString::number(m_process->processId());
+    const QString pwDump = QStandardPaths::findExecutable(QStringLiteral("pw-dump"));
+    const QString wpctl = QStandardPaths::findExecutable(QStringLiteral("wpctl"));
+    if (pwDump.isEmpty() || wpctl.isEmpty()) {
+        return;
+    }
+    auto *proc = new QProcess(this);
+    proc->setProcessEnvironment(cleanHostEnvironment());
+    connect(proc, &QProcess::finished, this, [proc, wpctl, pidStr, mute](int exitCode, QProcess::ExitStatus) {
+        const QByteArray raw = proc->readAllStandardOutput();
+        proc->deleteLater();
+        if (exitCode != 0 || raw.isEmpty()) {
+            return;
+        }
+        const QJsonDocument doc = QJsonDocument::fromJson(raw);
+        if (!doc.isArray()) {
+            return;
+        }
+        for (const QJsonValue &val : doc.array()) {
+            const QJsonObject obj = val.toObject();
+            if (obj.value(QStringLiteral("type")).toString() != QLatin1String("PipeWire:Interface:Node")) {
+                continue;
+            }
+            const QJsonObject props = obj.value(QStringLiteral("info")).toObject()
+                                          .value(QStringLiteral("props")).toObject();
+            if (!props.value(QStringLiteral("media.class")).toString().contains(QStringLiteral("Stream/Output/Audio"), Qt::CaseInsensitive)) {
+                continue;
+            }
+            if (props.value(QStringLiteral("application.process.id")).toVariant().toString() != pidStr) {
+                continue;
+            }
+            const int nodeId = obj.value(QStringLiteral("id")).toInt(0);
+            if (nodeId > 0) {
+                QProcess wp;
+                wp.setProgram(wpctl);
+                wp.setArguments({QStringLiteral("set-mute"), QString::number(nodeId),
+                                 mute ? QStringLiteral("1") : QStringLiteral("0")});
+                wp.setProcessEnvironment(cleanHostEnvironment());
+                wp.startDetached();
+            }
+        }
+    });
+    proc->start(pwDump, {QStringLiteral("Node")});
 }
 
 void NativeSceneBackend::setScaleMode(ScaleMode mode) {

@@ -30,6 +30,7 @@ WallpaperManager::WallpaperManager(QObject *parent)
     , m_config(ConfigManager::load())
     , m_powerTimer(new QTimer(this))
     , m_fullscreenMonitor(new FullscreenMonitor(this))
+    , m_audioMonitor(new AudioActivityMonitor(this))
     , m_restoreTimer(new QTimer(this))
     , m_saveTimer(new QTimer(this))
     , m_hotkeyManager(new HotkeyManager(this)) {
@@ -37,6 +38,25 @@ WallpaperManager::WallpaperManager(QObject *parent)
     connect(m_hotkeyManager, &HotkeyManager::statusMessage, this, &WallpaperManager::statusChanged);
     connect(m_powerTimer, &QTimer::timeout, this, &WallpaperManager::onPowerMonitorTick);
     m_powerTimer->start(2000);
+
+    m_audioMonitor->setExcludedPidsProvider([this]() {
+        QSet<qint64> pids;
+        for (auto it = m_sessions.constBegin(); it != m_sessions.constEnd(); ++it) {
+            if (it->backend) {
+                for (qint64 pid : it->backend->ownedAudioPids()) {
+                    if (pid > 0) {
+                        pids.insert(pid);
+                    }
+                }
+            }
+        }
+        return pids;
+    });
+    connect(m_audioMonitor, &AudioActivityMonitor::otherAudioPlayingChanged,
+            this, [this](bool playing) {
+                m_otherAudioPlaying = playing;
+                reapplyPowerPolicy();
+            });
 
     connect(m_fullscreenMonitor, &FullscreenMonitor::obscuredOutputsChanged,
             this, [this](const QSet<QString> &) {
@@ -61,6 +81,9 @@ WallpaperManager::WallpaperManager(QObject *parent)
 }
 
 WallpaperManager::~WallpaperManager() {
+    if (m_audioMonitor) {
+        m_audioMonitor->setEnabled(false);
+    }
     flushPendingSave();
     // Halt runtime playlist timers WITHOUT clearing persisted playlist.active flags,
     // so reopening Wayloom remembers and resumes active playlists automatically.
@@ -514,9 +537,10 @@ bool WallpaperManager::applySingleScreen(QScreen *screen,
                            (m_config.onBatteryAction == QLatin1String("fps30"));
     const int effectiveFps = battFps30 ? qMin(30, cfg.fpsLimit) : cfg.fpsLimit;
 
+    const bool initialMuted = forceMuted || cfg.muted || (m_config.muteOnOtherAudio && m_otherAudioPlaying);
     backend->setScaleMode(cfg.scaleMode);
     backend->setVolume(cfg.volume);
-    backend->setMuted(forceMuted ? true : cfg.muted);
+    backend->setMuted(initialMuted);
     backend->setFpsLimit(effectiveFps);
     backend->setQualityPreset(resolvedSceneQuality());
     backend->setPlaybackSpeed(cfg.playbackSpeed);
@@ -555,6 +579,8 @@ bool WallpaperManager::applySingleScreen(QScreen *screen,
     session.backend = backend;
     session.item = item;
     session.resolvedMode = mode;
+    session.forceMuted = forceMuted;
+    session.effectivelyMuted = initialMuted;
     session.fpsThrottled = battFps30;
     m_sessions.insert(screenName, session);
 
@@ -753,6 +779,11 @@ void WallpaperManager::stopScreen(const QString &screenName) {
         session.hostWindow->allowCloseAndClose();
         session.hostWindow->deleteLater();
     }
+    if (m_sessions.isEmpty() && m_audioMonitor) {
+        m_audioMonitor->setEnabled(false);
+        m_otherAudioPlaying = false;
+        m_mutedByOtherAudio = false;
+    }
 }
 
 void WallpaperManager::stopAll() {
@@ -862,19 +893,17 @@ void WallpaperManager::setPausedAll(bool paused) {
 }
 
 void WallpaperManager::setMuted(const QString &screenName, bool muted) {
-    if (auto it = m_sessions.find(screenName); it != m_sessions.end()) {
-        if (it->backend) {
-            it->backend->setMuted(muted);
-        } else if (!it->mirrorSourceScreen.isEmpty()) {
-            if (auto src = m_sessions.find(it->mirrorSourceScreen); src != m_sessions.end() && src->backend) {
-                src->backend->setMuted(muted);
-            }
-        }
-    }
     if (m_config.screens.contains(screenName)) {
         m_config.screens[screenName].muted = muted;
-        saveConfig();
     }
+    if (auto it = m_sessions.constFind(screenName);
+        it != m_sessions.constEnd() && !it->mirrorSourceScreen.isEmpty()) {
+        if (m_config.screens.contains(it->mirrorSourceScreen)) {
+            m_config.screens[it->mirrorSourceScreen].muted = muted;
+        }
+    }
+    saveConfig();
+    reapplyPowerPolicy();
 }
 
 void WallpaperManager::setVolume(const QString &screenName, int volume) {
@@ -891,6 +920,7 @@ void WallpaperManager::setVolume(const QString &screenName, int volume) {
         m_config.screens[screenName].volume = volume;
         saveConfigSoon();
     }
+    reapplyPowerPolicy();
 }
 
 void WallpaperManager::setScaleMode(const QString &screenName, ScaleMode mode) {
@@ -1637,6 +1667,7 @@ void WallpaperManager::reapplyPowerPolicy() {
 
     bool anyFsPaused = false;
     bool anySessionPaused = sessionLocked;
+    bool anyAudibleSession = false;
 
     for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it) {
         const QString &screenName = it.key();
@@ -1687,6 +1718,48 @@ void WallpaperManager::reapplyPowerPolicy() {
                 : 60;
             s.backend->setFpsLimit(wantFps30 ? qMin(30, baseFps) : baseFps);
         }
+
+        const bool userMuted = m_config.screens.contains(screenName)
+            ? m_config.screens.value(screenName).muted
+            : false;
+        const int userVolume = m_config.screens.contains(screenName)
+            ? m_config.screens.value(screenName).volume
+            : 50;
+        if (!wantPaused && !s.forceMuted && !userMuted && userVolume > 0) {
+            anyAudibleSession = true;
+        }
+    }
+
+    // Only run PipeWire/PulseAudio external-audio polling when enabled and at least one
+    // wallpaper could actually produce audio (zero idle overhead when disabled/muted/paused).
+    const bool needAudioMonitor = m_config.muteOnOtherAudio && anyAudibleSession;
+    if (m_audioMonitor) {
+        m_audioMonitor->setEnabled(needAudioMonitor);
+    }
+    if (!needAudioMonitor) {
+        m_otherAudioPlaying = false;
+    }
+
+    const bool otherAudioMute = needAudioMonitor && m_otherAudioPlaying;
+    for (auto it = m_sessions.begin(); it != m_sessions.end(); ++it) {
+        const QString &screenName = it.key();
+        ActiveScreenSession &s = it.value();
+        if (!s.backend) {
+            continue;
+        }
+        const bool userMuted = m_config.screens.contains(screenName)
+            ? m_config.screens.value(screenName).muted
+            : false;
+        const bool wantMuted = s.forceMuted || userMuted || otherAudioMute;
+        if (wantMuted != s.effectivelyMuted) {
+            s.effectivelyMuted = wantMuted;
+            s.backend->setMuted(wantMuted);
+        }
+    }
+
+    if (otherAudioMute != m_mutedByOtherAudio) {
+        m_mutedByOtherAudio = otherAudioMute;
+        Q_EMIT statusChanged(otherAudioMute ? L("msg.muted_other_audio") : L("msg.unmuted_other_audio"));
     }
 
     if (anySessionPaused != m_pausedBySession) {

@@ -95,6 +95,7 @@ public:
     void setInteractive(bool interactive) override;
     void setUvCrop(const QRectF &crop) override;
     void applyCustomProperties(const QJsonObject &props) override;
+    QVector<qint64> ownedAudioPids() const override { return findWallpaperProcessPids(); }
 
     // For automated verification / external cursor forwarding
     void injectTestKey(uint32_t evdevKey, bool pressed) { m_inputBridge.sendKey(evdevKey, pressed); }

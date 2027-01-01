@@ -1,6 +1,7 @@
 #pragma once
 
 #include "backends/WallpaperBackend.h"
+#include "core/AudioActivityMonitor.h"
 #include "core/ConfigManager.h"
 #include "core/FullscreenMonitor.h"
 #include "core/HardwareDetector.h"
@@ -28,6 +29,8 @@ struct ActiveScreenSession {
     QString mirrorSourceScreen;            // Screen owning the backend when mirrored
     WallpaperItem item;
     BackendMode resolvedMode = BackendMode::Auto;
+    bool forceMuted = false;
+    bool effectivelyMuted = false;
     bool effectivelyPaused = false;
     bool fpsThrottled = false;
 };
@@ -172,10 +175,13 @@ private:
 
     QTimer *m_powerTimer = nullptr;
     FullscreenMonitor *m_fullscreenMonitor = nullptr;
+    AudioActivityMonitor *m_audioMonitor = nullptr;
     bool m_pausedByUser = false;
     bool m_pausedByBattery = false;
     bool m_pausedByFullscreen = false;
     bool m_pausedBySession = false;
+    bool m_otherAudioPlaying = false;
+    bool m_mutedByOtherAudio = false;
 
     QMap<QString, PlaylistRunner> m_playlistRunners;
 
