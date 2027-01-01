@@ -31,6 +31,8 @@ private:
     void relaunch();
     void applyProcessAudioMute(bool mute);
 
+    bool m_launchedSilent = false;
+
     QString m_binaryPath;
     QString m_screenName;
     WallpaperItem m_currentItem;

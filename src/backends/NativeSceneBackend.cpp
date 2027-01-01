@@ -56,7 +56,8 @@ void NativeSceneBackend::relaunch() {
     args << QStringLiteral("--screen-root") << m_screenName
          << QStringLiteral("--fps") << QString::number(m_fpsLimit);
 
-    if (m_muted || m_volume <= 0) {
+    m_launchedSilent = m_muted || m_volume <= 0;
+    if (m_launchedSilent) {
         args << QStringLiteral("--silent");
     } else {
         args << QStringLiteral("--volume") << QString::number(m_volume);
@@ -139,6 +140,12 @@ void NativeSceneBackend::setMuted(bool muted) {
         return;
     }
     m_muted = muted;
+    // A process started with --silent has no audio stream to unmute, so restart it with sound
+    if (!muted && m_launchedSilent && m_volume > 0 && m_process &&
+        m_process->state() != QProcess::NotRunning) {
+        relaunch();
+        return;
+    }
     applyProcessAudioMute(muted);
 }
 
