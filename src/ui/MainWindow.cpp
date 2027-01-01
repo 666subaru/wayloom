@@ -710,11 +710,31 @@ void MainWindow::setupUi() {
 
     // Manual age-rating override bar (shown for unrated or user-marked wallpapers; never edits project.json)
     m_ageOverrideBar = new QWidget(detailInner);
-    auto *ageBarLay = new QHBoxLayout(m_ageOverrideBar);
-    ageBarLay->setContentsMargins(0, 2, 0, 2);
-    ageBarLay->setSpacing(5);
+    auto *ageBarOuter = new QVBoxLayout(m_ageOverrideBar);
+    ageBarOuter->setContentsMargins(0, 2, 0, 2);
+    ageBarOuter->setSpacing(4);
+
+    auto *ageHeaderRow = new QHBoxLayout();
+    ageHeaderRow->setContentsMargins(0, 0, 0, 0);
+    ageHeaderRow->setSpacing(6);
     m_ageOverrideLbl = new QLabel(m_ageOverrideBar);
     m_ageOverrideLbl->setStyleSheet(QStringLiteral("color:#f59e0b; font-size:11px; font-weight:600;"));
+    m_resetAgeBtn = new QPushButton(m_ageOverrideBar);
+    m_resetAgeBtn->setObjectName(QStringLiteral("GhostBtn"));
+    m_resetAgeBtn->setFixedHeight(22);
+    m_resetAgeBtn->setIcon(UiIcons::icon(UiIcons::Name::Reset, ghostInk, 12));
+    m_resetAgeBtn->setIconSize(QSize(12, 12));
+    m_resetAgeBtn->setStyleSheet(QStringLiteral(
+        "QPushButton { background:#21252e; border:1px solid #303642; border-radius:4px; padding:1px 7px; font-size:11px; color:#cbd5e1; }"
+        "QPushButton:hover { background:#2b313e; color:#ffffff; }"));
+    ageHeaderRow->addWidget(m_ageOverrideLbl);
+    ageHeaderRow->addStretch(1);
+    ageHeaderRow->addWidget(m_resetAgeBtn);
+    ageBarOuter->addLayout(ageHeaderRow);
+
+    auto *ageBtnRow = new QHBoxLayout();
+    ageBtnRow->setContentsMargins(0, 0, 0, 0);
+    ageBtnRow->setSpacing(5);
     m_markEveryoneBtn = new QPushButton(m_ageOverrideBar);
     m_markEveryoneBtn->setFixedHeight(24);
     m_markEveryoneBtn->setCheckable(true);
@@ -722,6 +742,13 @@ void MainWindow::setupUi() {
         "QPushButton { background:#21252e; border:1px solid #303642; border-radius:4px; padding:2px 8px; font-size:11px; color:#cfd5df; }"
         "QPushButton:hover { background:#2b313e; color:#ffffff; }"
         "QPushButton:checked { background:#1d4ed8; border-color:#3b82f6; color:#ffffff; }"));
+    m_markQuestionableBtn = new QPushButton(m_ageOverrideBar);
+    m_markQuestionableBtn->setFixedHeight(24);
+    m_markQuestionableBtn->setCheckable(true);
+    m_markQuestionableBtn->setStyleSheet(QStringLiteral(
+        "QPushButton { background:#21252e; border:1px solid #303642; border-radius:4px; padding:2px 8px; font-size:11px; color:#cfd5df; }"
+        "QPushButton:hover { background:#3a2f1c; color:#fde68a; }"
+        "QPushButton:checked { background:#92400e; border-color:#f59e0b; color:#fef3c7; }"));
     m_markMatureBtn = new QPushButton(m_ageOverrideBar);
     m_markMatureBtn->setFixedHeight(24);
     m_markMatureBtn->setCheckable(true);
@@ -729,14 +756,14 @@ void MainWindow::setupUi() {
         "QPushButton { background:#21252e; border:1px solid #303642; border-radius:4px; padding:2px 8px; font-size:11px; color:#cfd5df; }"
         "QPushButton:hover { background:#3a2024; color:#ffb3ba; }"
         "QPushButton:checked { background:#991b1b; border-color:#dc2626; color:#ffffff; }"));
-    m_resetAgeBtn = new QPushButton(m_ageOverrideBar);
-    m_resetAgeBtn->setObjectName(QStringLiteral("GhostBtn"));
-    m_resetAgeBtn->setFixedHeight(24);
-    m_resetAgeBtn->setIcon(UiIcons::icon(UiIcons::Name::Reset, ghostInk, 12));
-    m_resetAgeBtn->setIconSize(QSize(12, 12));
     connect(m_markEveryoneBtn, &QPushButton::clicked, this, [this]() {
         if (m_selectedItem.isValid()) {
             onSetAgeRatingOverride(m_selectedItem, static_cast<int>(AgeRating::Everyone));
+        }
+    });
+    connect(m_markQuestionableBtn, &QPushButton::clicked, this, [this]() {
+        if (m_selectedItem.isValid()) {
+            onSetAgeRatingOverride(m_selectedItem, static_cast<int>(AgeRating::Questionable));
         }
     });
     connect(m_markMatureBtn, &QPushButton::clicked, this, [this]() {
@@ -749,11 +776,11 @@ void MainWindow::setupUi() {
             onSetAgeRatingOverride(m_selectedItem, -1);
         }
     });
-    ageBarLay->addWidget(m_ageOverrideLbl);
-    ageBarLay->addWidget(m_markEveryoneBtn);
-    ageBarLay->addWidget(m_markMatureBtn);
-    ageBarLay->addWidget(m_resetAgeBtn);
-    ageBarLay->addStretch(1);
+    ageBtnRow->addWidget(m_markEveryoneBtn);
+    ageBtnRow->addWidget(m_markQuestionableBtn);
+    ageBtnRow->addWidget(m_markMatureBtn);
+    ageBtnRow->addStretch(1);
+    ageBarOuter->addLayout(ageBtnRow);
     m_ageOverrideBar->hide();
     dLayout->addWidget(m_ageOverrideBar);
 
@@ -1119,9 +1146,22 @@ void MainWindow::retranslateUi() {
     m_rateQuestionableCheck->setText(L("age.questionable"));
     m_rateMatureCheck->setText(L("age.mature"));
     if (m_ageOverrideLbl) m_ageOverrideLbl->setText(L("prop.age_override"));
-    if (m_markEveryoneBtn) m_markEveryoneBtn->setText(L("age.everyone"));
-    if (m_markMatureBtn) m_markMatureBtn->setText(QStringLiteral("18+"));
-    if (m_resetAgeBtn) m_resetAgeBtn->setToolTip(L("ctx.age_reset"));
+    if (m_markEveryoneBtn) {
+        m_markEveryoneBtn->setText(L("age.everyone"));
+        m_markEveryoneBtn->setToolTip(L("age.everyone"));
+    }
+    if (m_markQuestionableBtn) {
+        m_markQuestionableBtn->setText(QStringLiteral("13+"));
+        m_markQuestionableBtn->setToolTip(L("age.questionable"));
+    }
+    if (m_markMatureBtn) {
+        m_markMatureBtn->setText(QStringLiteral("18+"));
+        m_markMatureBtn->setToolTip(L("age.mature"));
+    }
+    if (m_resetAgeBtn) {
+        m_resetAgeBtn->setText(L("ctx.age_reset"));
+        m_resetAgeBtn->setToolTip(L("ctx.age_reset"));
+    }
 
     m_typeSectionLbl->setText(LU("sec.type"));
     m_typeSceneCheck->setText(L("type.scene"));
@@ -2295,8 +2335,15 @@ void MainWindow::updateInspector(const WallpaperItem &item) {
         const bool showBar = (item.detectedAgeRating == AgeRating::Unknown || item.ageRatingOverridden);
         m_ageOverrideBar->setVisible(showBar);
         if (showBar) {
-            const QSignalBlocker bE(m_markEveryoneBtn), bM(m_markMatureBtn);
+            if (m_ageOverrideLbl) {
+                m_ageOverrideLbl->setStyleSheet(
+                    item.ageRatingOverridden
+                        ? QStringLiteral("color:#93c5fd; font-size:11px; font-weight:600;")
+                        : QStringLiteral("color:#f59e0b; font-size:11px; font-weight:600;"));
+            }
+            const QSignalBlocker bE(m_markEveryoneBtn), bQ(m_markQuestionableBtn), bM(m_markMatureBtn);
             m_markEveryoneBtn->setChecked(item.ageRating == AgeRating::Everyone);
+            m_markQuestionableBtn->setChecked(item.ageRating == AgeRating::Questionable);
             m_markMatureBtn->setChecked(item.ageRating == AgeRating::Mature);
             m_resetAgeBtn->setVisible(item.ageRatingOverridden);
         }

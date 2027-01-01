@@ -330,6 +330,7 @@ void WallpaperCard::contextMenuEvent(QContextMenuEvent *event) {
         "QMenu { background:#1e2128; border:1px solid #2e333e; border-radius:6px; padding:4px; color:#e5e9f0; }"
         "QMenu::item { padding:6px 20px 6px 12px; border-radius:4px; }"
         "QMenu::item:selected { background:#2c3548; color:#ffffff; }"
+        "QMenu::item:disabled { color:#6b7280; }"
         "QMenu::separator { height:1px; background:#2b303b; margin:4px 8px; }"
     );
     menu.setStyleSheet(menuStyle);
@@ -382,14 +383,24 @@ void WallpaperCard::contextMenuEvent(QContextMenuEvent *event) {
     auto *ageEveryoneAct = ageMenu->addAction(L("age.everyone"));
     ageEveryoneAct->setCheckable(true);
     ageEveryoneAct->setChecked(m_item.ageRating == AgeRating::Everyone);
+    auto *ageQuestionableAct = ageMenu->addAction(L("age.questionable"));
+    ageQuestionableAct->setCheckable(true);
+    ageQuestionableAct->setChecked(m_item.ageRating == AgeRating::Questionable);
     auto *ageMatureAct = ageMenu->addAction(L("age.mature"));
     ageMatureAct->setCheckable(true);
     ageMatureAct->setChecked(m_item.ageRating == AgeRating::Mature);
-    QAction *ageResetAct = nullptr;
-    if (m_item.ageRatingOverridden) {
-        ageMenu->addSeparator();
-        ageResetAct = ageMenu->addAction(L("ctx.age_reset"));
+    ageMenu->addSeparator();
+    QString detectedLabel;
+    switch (m_item.detectedAgeRating) {
+    case AgeRating::Everyone:     detectedLabel = L("age.everyone"); break;
+    case AgeRating::Questionable: detectedLabel = L("age.questionable"); break;
+    case AgeRating::Mature:       detectedLabel = L("age.mature"); break;
+    case AgeRating::Unknown:      detectedLabel = L("age.unknown"); break;
     }
+    auto *ageResetAct = ageMenu->addAction(
+        UiIcons::icon(UiIcons::Name::Reset, m_item.ageRatingOverridden ? accent : QColor(0x6b, 0x72, 0x80), 14),
+        QStringLiteral("%1 — %2").arg(L("ctx.age_reset"), detectedLabel));
+    ageResetAct->setEnabled(m_item.ageRatingOverridden);
 
     auto *viewMenu = menu.addMenu(UiIcons::icon(UiIcons::Name::Grid, ink, 14), L("ctx.view"));
     viewMenu->setStyleSheet(menuStyle);
@@ -413,14 +424,15 @@ void WallpaperCard::contextMenuEvent(QContextMenuEvent *event) {
     connect(ageEveryoneAct, &QAction::triggered, this, [this]() {
         Q_EMIT ageRatingOverrideRequested(m_item, static_cast<int>(AgeRating::Everyone));
     });
+    connect(ageQuestionableAct, &QAction::triggered, this, [this]() {
+        Q_EMIT ageRatingOverrideRequested(m_item, static_cast<int>(AgeRating::Questionable));
+    });
     connect(ageMatureAct, &QAction::triggered, this, [this]() {
         Q_EMIT ageRatingOverrideRequested(m_item, static_cast<int>(AgeRating::Mature));
     });
-    if (ageResetAct) {
-        connect(ageResetAct, &QAction::triggered, this, [this]() {
-            Q_EMIT ageRatingOverrideRequested(m_item, -1);
-        });
-    }
+    connect(ageResetAct, &QAction::triggered, this, [this]() {
+        Q_EMIT ageRatingOverrideRequested(m_item, -1);
+    });
     connect(szSmall, &QAction::triggered, this, [this]() { Q_EMIT cardSizeChanged(0); });
     connect(szMed, &QAction::triggered, this, [this]() { Q_EMIT cardSizeChanged(1); });
     connect(szLarge, &QAction::triggered, this, [this]() { Q_EMIT cardSizeChanged(2); });

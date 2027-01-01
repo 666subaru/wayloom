@@ -172,6 +172,7 @@ private:
     QWidget *m_ageOverrideBar = nullptr;
     QLabel *m_ageOverrideLbl = nullptr;
     QPushButton *m_markEveryoneBtn = nullptr;
+    QPushButton *m_markQuestionableBtn = nullptr;
     QPushButton *m_markMatureBtn = nullptr;
     QPushButton *m_resetAgeBtn = nullptr;
     QPushButton *m_applyBtn = nullptr;
