@@ -36,6 +36,10 @@ ProtonGlCanvas::ProtonGlCanvas(QWidget *parent)
 }
 
 ProtonGlCanvas::~ProtonGlCanvas() {
+    cleanupGl();
+}
+
+void ProtonGlCanvas::cleanupGl() {
     if (context()) {
         makeCurrent();
         if (m_texId != 0) {
@@ -45,7 +49,15 @@ ProtonGlCanvas::~ProtonGlCanvas() {
         delete m_shader;
         m_shader = nullptr;
         doneCurrent();
+    } else {
+        m_texId = 0;
+        delete m_shader;
+        m_shader = nullptr;
     }
+    QMutexLocker lock(&m_mutex);
+    m_texW = 0;
+    m_texH = 0;
+    m_frameDirty = m_latestFrame.valid();
 }
 
 void ProtonGlCanvas::submitFrame(const CapturedFrame &frame, bool clearOverlay) {
@@ -169,6 +181,22 @@ void ProtonGlCanvas::setOverlayMessage(const QString &msg) {
 
 void ProtonGlCanvas::initializeGL() {
     initializeOpenGLFunctions();
+    if (context()) {
+        connect(context(), &QOpenGLContext::aboutToBeDestroyed, this, &ProtonGlCanvas::cleanupGl,
+                static_cast<Qt::ConnectionType>(Qt::DirectConnection | Qt::UniqueConnection));
+    }
+    if (m_texId != 0) {
+        glDeleteTextures(1, &m_texId);
+        m_texId = 0;
+    }
+    delete m_shader;
+    m_shader = nullptr;
+    {
+        QMutexLocker lock(&m_mutex);
+        m_texW = 0;
+        m_texH = 0;
+        m_frameDirty = m_latestFrame.valid();
+    }
     glGenTextures(1, &m_texId);
     glBindTexture(GL_TEXTURE_2D, m_texId);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);

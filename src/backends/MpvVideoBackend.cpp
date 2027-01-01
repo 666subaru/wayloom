@@ -60,6 +60,7 @@ void MpvGlWidget::cleanupGl() {
         m_mpvGl = nullptr;
         doneCurrent();
     }
+    m_glInitialized = false;
 }
 
 void *MpvGlWidget::getProcAddress(void *ctx, const char *name) {
@@ -81,7 +82,8 @@ void MpvGlWidget::initializeGL() {
         return;
     }
 
-    connect(context(), &QOpenGLContext::aboutToBeDestroyed, this, &MpvGlWidget::cleanupGl, Qt::DirectConnection);
+    connect(context(), &QOpenGLContext::aboutToBeDestroyed, this, &MpvGlWidget::cleanupGl,
+            static_cast<Qt::ConnectionType>(Qt::DirectConnection | Qt::UniqueConnection));
 
     mpv_opengl_init_params glInitParams{getProcAddress, nullptr};
     mpv_render_param params[] = {
@@ -97,7 +99,11 @@ void MpvGlWidget::initializeGL() {
 
     mpv_render_context_set_update_callback(m_mpvGl, &MpvGlWidget::onRenderUpdateCallback, this);
     m_glInitialized = true;
-    applyPendingLoad();
+    if (!m_fileLoaded) {
+        applyPendingLoad();
+    } else {
+        update();
+    }
 }
 
 void MpvGlWidget::paintGL() {
@@ -140,6 +146,7 @@ void MpvGlWidget::applyPendingLoad() {
     const QByteArray utf8 = m_pendingFile.toUtf8();
     const char *cmd[] = {"loadfile", utf8.constData(), "replace", nullptr};
     mpv_command_async(m_mpv, 0, cmd);
+    m_fileLoaded = true;
     setScaleMode(m_scaleMode);
     setVolume(m_volume);
     setMuted(m_muted);
@@ -152,6 +159,7 @@ bool MpvGlWidget::loadFile(const QString &filePath) {
         return false;
     }
     m_pendingFile = filePath;
+    m_fileLoaded = false;
     if (m_glInitialized) {
         applyPendingLoad();
     }
@@ -160,6 +168,7 @@ bool MpvGlWidget::loadFile(const QString &filePath) {
 
 void MpvGlWidget::stopPlayback() {
     m_pendingFile.clear();
+    m_fileLoaded = false;
     if (m_mpv) {
         const char *cmd[] = {"stop", nullptr};
         mpv_command_async(m_mpv, 0, cmd);

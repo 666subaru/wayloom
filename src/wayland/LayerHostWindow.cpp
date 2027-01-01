@@ -1,6 +1,7 @@
 #include "LayerHostWindow.h"
 
 #include <LayerShellQt/Window>
+#include <QCloseEvent>
 #include <QGuiApplication>
 #include <QPalette>
 #include <QResizeEvent>
@@ -34,12 +35,16 @@ void applyOptionalLayerProps(LayerWin *lw, QScreen *screen) {
 LayerHostWindow::LayerHostWindow(QScreen *targetScreen, QWidget *parent)
     : QWidget(parent)
     , m_screen(targetScreen ? targetScreen : QGuiApplication::primaryScreen())
-    , m_layout(new QVBoxLayout(this)) {
+    , m_layout(new QVBoxLayout(this))
+    , m_recoveryTimer(new QTimer(this)) {
     setAttribute(Qt::WA_DontCreateNativeAncestors);
     setAttribute(Qt::WA_NativeWindow);
     setAttribute(Qt::WA_ShowWithoutActivating);
     setAttribute(Qt::WA_TransparentForMouseEvents, true);
     setFocusPolicy(Qt::NoFocus);
+
+    m_recoveryTimer->setSingleShot(true);
+    connect(m_recoveryTimer, &QTimer::timeout, this, &LayerHostWindow::recoverLayerSurface);
 
     // Pure black background avoids white flashes during transitions
     QPalette pal = palette();
@@ -86,7 +91,7 @@ void LayerHostWindow::configureWaylandLayer() {
     if (m_screen) {
         win->setScreen(m_screen);
     }
-    win->setFlag(Qt::WindowTransparentForInput, true);
+    win->setFlag(Qt::WindowTransparentForInput, !m_interactive);
 
     const bool isWayland = QGuiApplication::platformName().contains(QStringLiteral("wayland"), Qt::CaseInsensitive);
     if (isWayland) {
@@ -110,7 +115,10 @@ void LayerHostWindow::configureWaylandLayer() {
             layerWindow->setAnchors(anchors);
             // -1 tells the compositor to span the entire output behind panels/docks
             layerWindow->setExclusiveZone(-1);
-            layerWindow->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityNone);
+            layerWindow->setKeyboardInteractivity(
+                m_interactive
+                    ? LayerShellQt::Window::KeyboardInteractivityOnDemand
+                    : LayerShellQt::Window::KeyboardInteractivityNone);
             layerWindow->setScope(QStringLiteral("wayloom-background"));
             applyOptionalLayerProps(layerWindow, m_screen);
         }
@@ -140,6 +148,7 @@ void LayerHostWindow::clearContentWidget() {
 }
 
 void LayerHostWindow::presentOnBackground() {
+    m_allowClose = false;
     configureWaylandLayer();
     if (m_screen) {
         setGeometry(m_screen->geometry());
@@ -148,12 +157,89 @@ void LayerHostWindow::presentOnBackground() {
     show();
 }
 
+void LayerHostWindow::allowCloseAndClose() {
+    m_allowClose = true;
+    if (m_recoveryTimer) {
+        m_recoveryTimer->stop();
+    }
+    close();
+}
+
 void LayerHostWindow::setInteractive(bool interactive) {
     if (m_interactive == interactive) {
         return;
     }
     m_interactive = interactive;
     applyInputPassThrough();
+}
+
+void LayerHostWindow::closeEvent(QCloseEvent *event) {
+    if (m_allowClose) {
+        QWidget::closeEvent(event);
+        return;
+    }
+
+    // If the associated physical screen was disconnected/removed, allow the close
+    // so WallpaperManager::onScreenRemoved cleans up cleanly without fighting the compositor.
+    if (!m_screen || !QGuiApplication::screens().contains(m_screen)) {
+        QWidget::closeEvent(event);
+        return;
+    }
+
+    // Desktop wallpaper host windows must never vanish when the user presses Alt+F4 on the
+    // desktop (KWin/compositors treat focused layer-shell surfaces as closeable and send
+    // zwlr_layer_surface_v1::closed, which LayerShellQt turns into QWindow::close()).
+    event->ignore();
+    scheduleLayerSurfaceRecovery();
+}
+
+void LayerHostWindow::scheduleLayerSurfaceRecovery() {
+    if (m_allowClose || m_recovering) {
+        return;
+    }
+    const bool isWayland = QGuiApplication::platformName().contains(QStringLiteral("wayland"), Qt::CaseInsensitive);
+    if (!isWayland) {
+        if (!isVisible()) {
+            presentOnBackground();
+        }
+        return;
+    }
+
+    if (!m_recoveryWindow.isValid() || m_recoveryWindow.elapsed() > 2000) {
+        m_recoveryWindow.restart();
+        m_recentRecoveries = 0;
+    }
+    ++m_recentRecoveries;
+    const int delayMs = (m_recentRecoveries > 6) ? 350 : 0;
+    if (!m_recoveryTimer->isActive()) {
+        m_recoveryTimer->start(delayMs);
+    }
+}
+
+void LayerHostWindow::recoverLayerSurface() {
+    if (m_allowClose || m_recovering) {
+        return;
+    }
+    if (!m_screen || !QGuiApplication::screens().contains(m_screen)) {
+        return;
+    }
+
+    m_recovering = true;
+    // Per zwlr_layer_surface_v1 protocol, once the compositor sends `closed`, the old layer
+    // surface is permanently dead (KWin ignores future configure events on it; wlroots unmaps it).
+    // Hiding and re-showing destroys the closed surface and creates a fresh zwlr_layer_surface_v1
+    // with activateOnShow=false so the wallpaper stays visible without stealing keyboard focus.
+    hide();
+    m_configured = false;
+    configureWaylandLayer();
+    setGeometry(m_screen->geometry());
+    applyInputPassThrough();
+    show();
+    if (m_content) {
+        m_content->update();
+    }
+    m_recovering = false;
+    Q_EMIT layerSurfaceRecovered();
 }
 
 void LayerHostWindow::showEvent(QShowEvent *event) {
@@ -176,7 +262,7 @@ void LayerHostWindow::applyInputPassThrough() {
         m_content->setAttribute(Qt::WA_TransparentForMouseEvents, passThrough);
         m_content->setMouseTracking(m_interactive);
         m_content->setFocusPolicy(m_interactive ? Qt::StrongFocus : Qt::NoFocus);
-        if (m_interactive) {
+        if (m_interactive && !m_recovering) {
             m_content->setFocus();
         }
     }

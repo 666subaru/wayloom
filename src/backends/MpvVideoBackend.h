@@ -46,6 +46,7 @@ private:
     mpv_render_context *m_mpvGl = nullptr;
     QString m_pendingFile;
     bool m_glInitialized = false;
+    bool m_fileLoaded = false;
     ScaleMode m_scaleMode = ScaleMode::Fill;
     bool m_flipHorizontal = false;
     QRectF m_uvCrop{0.0, 0.0, 1.0, 1.0};

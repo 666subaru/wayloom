@@ -47,6 +47,9 @@ protected:
     void keyPressEvent(QKeyEvent *event) override;
     void keyReleaseEvent(QKeyEvent *event) override;
 
+private Q_SLOTS:
+    void cleanupGl();
+
 private:
     QMutex m_mutex;
     CapturedFrame m_latestFrame;

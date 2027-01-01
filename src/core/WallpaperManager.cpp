@@ -536,7 +536,7 @@ bool WallpaperManager::applySingleScreen(QScreen *screen,
     }
     if (!backend->start(item, targetPx)) {
         if (host) {
-            host->close();
+            host->allowCloseAndClose();
             host->deleteLater();
         }
         backend->deleteLater();
@@ -748,7 +748,7 @@ void WallpaperManager::stopScreen(const QString &screenName) {
     }
     if (session.hostWindow) {
         session.hostWindow->clearContentWidget();
-        session.hostWindow->close();
+        session.hostWindow->allowCloseAndClose();
         session.hostWindow->deleteLater();
     }
 }
