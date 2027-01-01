@@ -1286,13 +1286,14 @@ void MainWindow::setupTrayIcon() {
 
     m_trayStopAct = menu->addAction(L("tray.stop"));
     connect(m_trayStopAct, &QAction::triggered, this, [this]() {
-        m_manager->stopAll();
+        m_manager->clearAllSavedWallpapers();
         statusBar()->showMessage(L("msg.stopped_all"));
     });
 
     menu->addSeparator();
     m_trayQuitAct = menu->addAction(L("tray.quit"));
     connect(m_trayQuitAct, &QAction::triggered, qApp, [this]() {
+        m_manager->flushPendingSave();
         m_manager->stopAll();
         qApp->quit();
     });
@@ -2450,7 +2451,7 @@ void MainWindow::onOpenFolder() {
 
 void MainWindow::onStopScreenClicked() {
     if (QScreen *scr = selectedScreen()) {
-        m_manager->stopScreen(scr->name());
+        m_manager->clearScreenWallpaper(scr->name());
         statusBar()->showMessage(L("msg.stopped_screen").arg(scr->name()));
     }
 }
@@ -2578,8 +2579,10 @@ void MainWindow::closeEvent(QCloseEvent *event) {
         event->ignore();
         return;
     }
+    m_manager->flushPendingSave();
     m_manager->stopAll();
     QMainWindow::closeEvent(event);
+    qApp->quit();
 }
 
 void MainWindow::resizeEvent(QResizeEvent *event) {

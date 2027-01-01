@@ -62,7 +62,9 @@ WallpaperManager::WallpaperManager(QObject *parent)
 
 WallpaperManager::~WallpaperManager() {
     flushPendingSave();
-    stopAllPlaylists();
+    // Halt runtime playlist timers WITHOUT clearing persisted playlist.active flags,
+    // so reopening Wayloom remembers and resumes active playlists automatically.
+    haltPlaylistTimers();
     stopAll();
 }
 
@@ -762,6 +764,36 @@ void WallpaperManager::stopAll() {
     }
 }
 
+void WallpaperManager::clearScreenWallpaper(const QString &screenName) {
+    if (m_config.displayMode == DisplayMode::Clone || m_config.displayMode == DisplayMode::Stretch) {
+        clearAllSavedWallpapers();
+        return;
+    }
+    stopPlaylist(screenName);
+    stopScreen(screenName);
+    if (m_config.screens.contains(screenName)) {
+        m_config.screens[screenName].wallpaperDir.clear();
+        m_config.screens[screenName].filePath.clear();
+        saveConfig();
+    }
+}
+
+void WallpaperManager::clearAllSavedWallpapers() {
+    stopAllPlaylists();
+    stopAll();
+    bool changed = false;
+    for (auto it = m_config.screens.begin(); it != m_config.screens.end(); ++it) {
+        if (!it->wallpaperDir.isEmpty() || !it->filePath.isEmpty()) {
+            it->wallpaperDir.clear();
+            it->filePath.clear();
+            changed = true;
+        }
+    }
+    if (changed) {
+        saveConfig();
+    }
+}
+
 void WallpaperManager::openWallpaperInWindow(const WallpaperItem &item, const ScreenWallpaperConfig &cfg) {
     if (!item.isValid()) {
         return;
@@ -1069,17 +1101,81 @@ void WallpaperManager::stopPlaylist(const QString &screenName) {
     Q_EMIT playlistStateChanged(plKey, false, m_playlistRunners.value(plKey).currentIndex);
 }
 
-void WallpaperManager::stopAllPlaylists() {
+void WallpaperManager::haltPlaylistTimers() {
     for (auto it = m_playlistRunners.begin(); it != m_playlistRunners.end(); ++it) {
         if (it->timer) it->timer->stop();
         it->advanceDeferred = false;
         it->activeNamedPlaylist.clear();
     }
+}
+
+void WallpaperManager::stopAllPlaylists() {
+    haltPlaylistTimers();
     m_config.playlist.active = false;
     for (auto it = m_config.screenPlaylists.begin(); it != m_config.screenPlaylists.end(); ++it) {
         it->active = false;
     }
     saveConfig();
+}
+
+void WallpaperManager::resumeSavedPlaylist(const QString &screenName) {
+    const QString plKey = playlistKeyForScreen(screenName);
+    PlaylistConfig &pc = playlistConfigForScreen(screenName);
+    if (!pc.active || pc.items.isEmpty()) {
+        return;
+    }
+
+    // Check if the saved wallpaper for this screen/shared layout was already restored
+    WallpaperItem restored;
+    if (plKey == QLatin1String(kSharedPlaylistKey)) {
+        restored = activeWallpaper(screenName);
+    } else if (auto sit = m_sessions.constFind(plKey); sit != m_sessions.constEnd()) {
+        restored = sit->item;
+    }
+    const QString restoredKey = restored.isValid() ? restored.storageKey() : QString();
+    int matchIdx = -1;
+    if (!restoredKey.isEmpty()) {
+        for (int i = 0; i < pc.items.size(); ++i) {
+            const QString &entry = pc.items.at(i);
+            if (entry == restoredKey ||
+                (!restored.dirPath.isEmpty() && entry == restored.dirPath) ||
+                (!restored.filePath.isEmpty() && entry == restored.filePath)) {
+                matchIdx = i;
+                break;
+            }
+        }
+    }
+
+    if (matchIdx < 0 && !restored.isValid()) {
+        // Saved wallpaper wasn't restored (e.g. removed from disk) — let playlist start fresh
+        startPlaylist(screenName);
+        return;
+    }
+
+    // Keep the already-restored wallpaper running without double-launching Proton,
+    // and arm the playlist timer to advance to the next entry on schedule.
+    auto &runner = m_playlistRunners[plKey];
+    if (!runner.timer) {
+        runner.timer = new QTimer(this);
+        connect(runner.timer, &QTimer::timeout, this, [this, plKey]() {
+            if (isPlaylistKeyBlocked(plKey)) {
+                auto &r = m_playlistRunners[plKey];
+                if (!r.advanceDeferred) {
+                    r.advanceDeferred = true;
+                    Q_EMIT statusChanged(QStringLiteral("Tam ekran uygulama/kilit aktif — oynatma listesi geçişi ertelendi."));
+                }
+                return;
+            }
+            m_playlistRunners[plKey].advanceDeferred = false;
+            advancePlaylistKey(plKey, false);
+        });
+    }
+    runner.currentIndex = (matchIdx >= 0) ? matchIdx : 0;
+    runner.activeNamedPlaylist.clear();
+    runner.advanceDeferred = false;
+    const int intervalMs = qMax(1, pc.intervalMinutes) * 60 * 1000;
+    runner.timer->start(intervalMs);
+    Q_EMIT playlistStateChanged(plKey, true, runner.currentIndex);
 }
 
 void WallpaperManager::updatePlaylistTimer(const QString &screenName) {
@@ -1641,12 +1737,12 @@ bool WallpaperManager::isPipeWireReady() const {
     return QFileInfo::exists(runtimeDir + QStringLiteral("/pipewire-0"));
 }
 
-void WallpaperManager::restoreSavedWallpapersDeferred() {
+void WallpaperManager::restoreSavedWallpapersDeferred(int initialDelayMs) {
     m_restoreRequested = true;
     m_restoreCompleted = false;
     m_restoreAttempts = 0;
-    // Wait briefly so Wayland outputs, PipeWire daemon, and KDE Plasma desktop settle after login
-    QTimer::singleShot(1200, this, [this]() {
+    // Wait briefly so Wayland outputs, PipeWire daemon, and KDE Plasma desktop settle
+    QTimer::singleShot(qMax(0, initialDelayMs), this, [this]() {
         onRestoreReadinessTick();
     });
 }
@@ -1669,6 +1765,18 @@ void WallpaperManager::onRestoreReadinessTick() {
     restoreSavedWallpapers();
 }
 
+namespace {
+WallpaperSource inferSourceForSavedDir(const QString &dirPath) {
+    if (dirPath.contains(QStringLiteral("/projects/defaultprojects/"))) {
+        return WallpaperSource::DefaultPreset;
+    }
+    if (dirPath.contains(QStringLiteral("/steamapps/workshop/content/431960/"))) {
+        return WallpaperSource::SteamWorkshop;
+    }
+    return WallpaperSource::LocalCustom;
+}
+} // namespace
+
 void WallpaperManager::restoreSingleScreenFromConfig(QScreen *scr) {
     if (!scr) return;
     const QString name = scr->name();
@@ -1679,7 +1787,7 @@ void WallpaperManager::restoreSingleScreenFromConfig(QScreen *scr) {
     WorkshopScanner scanner;
     WallpaperItem item;
     if (!cfg.wallpaperDir.isEmpty() && QFileInfo::exists(cfg.wallpaperDir + QStringLiteral("/project.json"))) {
-        item = scanner.parseDirectory(cfg.wallpaperDir, WallpaperSource::SteamWorkshop);
+        item = scanner.parseDirectory(cfg.wallpaperDir, inferSourceForSavedDir(cfg.wallpaperDir));
     } else if (!cfg.filePath.isEmpty() && QFileInfo::exists(cfg.filePath)) {
         item = scanner.createFromVideoFile(cfg.filePath);
     }
@@ -1701,13 +1809,19 @@ void WallpaperManager::restoreSavedWallpapers() {
         ScreenWallpaperConfig cfg;
         if (m_config.screens.contains(primary->name())) {
             cfg = m_config.screens.value(primary->name());
-        } else if (!m_config.screens.isEmpty()) {
-            cfg = m_config.screens.constBegin().value();
+        } else {
+            // Fall back to any saved screen that actually has a wallpaper configured
+            for (auto it = m_config.screens.constBegin(); it != m_config.screens.constEnd(); ++it) {
+                if (!it->wallpaperDir.isEmpty() || !it->filePath.isEmpty()) {
+                    cfg = it.value();
+                    break;
+                }
+            }
         }
         WorkshopScanner scanner;
         WallpaperItem item;
         if (!cfg.wallpaperDir.isEmpty() && QFileInfo::exists(cfg.wallpaperDir + QStringLiteral("/project.json"))) {
-            item = scanner.parseDirectory(cfg.wallpaperDir, WallpaperSource::SteamWorkshop);
+            item = scanner.parseDirectory(cfg.wallpaperDir, inferSourceForSavedDir(cfg.wallpaperDir));
         } else if (!cfg.filePath.isEmpty() && QFileInfo::exists(cfg.filePath)) {
             item = scanner.createFromVideoFile(cfg.filePath);
         }
@@ -1717,35 +1831,41 @@ void WallpaperManager::restoreSavedWallpapers() {
     } else {
         // Stagger multi-monitor startups by 1200ms so simultaneous Proton prefixes start cleanly
         int delayMs = 0;
+        const bool syncedPl = isPlaylistSyncedAllScreens();
         for (QScreen *scr : screens) {
-            if (!m_config.screens.contains(scr->name())) {
+            const QString scrName = scr->name();
+            const bool hasSavedWp = m_config.screens.contains(scrName);
+            const auto plIt = m_config.screenPlaylists.constFind(scrName);
+            const bool hasActivePl = !syncedPl && plIt != m_config.screenPlaylists.constEnd() &&
+                                     plIt->active && !plIt->items.isEmpty();
+            if (!hasSavedWp && !hasActivePl) {
                 continue;
             }
+            auto restoreOne = [this, scrName, hasActivePl](QScreen *s) {
+                if (!s) return;
+                if (!m_sessions.contains(scrName)) {
+                    restoreSingleScreenFromConfig(s);
+                }
+                if (hasActivePl) {
+                    resumeSavedPlaylist(scrName);
+                }
+            };
             if (delayMs == 0) {
-                restoreSingleScreenFromConfig(scr);
+                restoreOne(scr);
             } else {
                 QPointer<QScreen> scrPtr(scr);
-                QTimer::singleShot(delayMs, this, [this, scrPtr]() {
-                    if (scrPtr && !m_sessions.contains(scrPtr->name())) {
-                        restoreSingleScreenFromConfig(scrPtr);
-                    }
+                QTimer::singleShot(delayMs, this, [restoreOne, scrPtr]() {
+                    restoreOne(scrPtr);
                 });
             }
             delayMs += 1200;
         }
     }
 
-    // Restore active shared or per-screen playlists
+    // Restore active shared playlist without re-launching an already-restored wallpaper
     if (isPlaylistSyncedAllScreens()) {
         if (m_config.playlist.active && !m_config.playlist.items.isEmpty()) {
-            startPlaylist();
-        }
-    } else {
-        for (QScreen *scr : screens) {
-            const auto it = m_config.screenPlaylists.constFind(scr->name());
-            if (it != m_config.screenPlaylists.constEnd() && it->active && !it->items.isEmpty()) {
-                startPlaylist(scr->name());
-            }
+            resumeSavedPlaylist();
         }
     }
 }

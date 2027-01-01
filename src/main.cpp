@@ -459,9 +459,12 @@ int main(int argc, char *argv[]) {
                                    parser.isSet(screenOpt) ? parser.value(screenOpt) : QString());
     }
 
-    // Defer saved wallpaper restoration until Qt's event loop is running and Wayland/PipeWire settle
-    if (parser.isSet(restoreOpt)) {
-        manager.restoreSavedWallpapersDeferred();
+    // Restore saved wallpapers/playlists both on autostart (--restore) and on normal GUI relaunch
+    // after closing Wayloom. Autostart waits slightly longer for KDE/PipeWire boot settle.
+    const bool shouldAutoRestore = (parser.isSet(restoreOpt) || isNormalGuiLaunch) &&
+                                   qEnvironmentVariableIntValue("WAYLOOM_NO_RESTORE") <= 0;
+    if (shouldAutoRestore) {
+        manager.restoreSavedWallpapersDeferred(parser.isSet(restoreOpt) ? 1200 : 250);
     }
 
     if (isNormalGuiLaunch && ipcServer.isListening()) {

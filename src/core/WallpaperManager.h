@@ -74,6 +74,8 @@ public:
     bool applyWallpaper(QScreen *screen, const WallpaperItem &item, const ScreenWallpaperConfig &cfg);
     void stopScreen(const QString &screenName);
     void stopAll();
+    void clearScreenWallpaper(const QString &screenName);
+    void clearAllSavedWallpapers();
 
     // Floating preview window ("Play in Window")
     void openWallpaperInWindow(const WallpaperItem &item, const ScreenWallpaperConfig &cfg);
@@ -121,7 +123,7 @@ public:
     bool triggerHotkeyById(const QString &id);
 
     void restoreSavedWallpapers();
-    void restoreSavedWallpapersDeferred();
+    void restoreSavedWallpapersDeferred(int initialDelayMs = 1200);
     QString activeBackendLabel(const QString &screenName) const;
     QString activeProtonName(const QString &screenName = {}) const;
     WallpaperItem activeWallpaper(const QString &screenName) const;
@@ -157,6 +159,8 @@ private:
                                    const WallpaperItem &item,
                                    bool preferSceneAspect) const;
     void advancePlaylistKey(const QString &plKey, bool manual);
+    void haltPlaylistTimers();
+    void resumeSavedPlaylist(const QString &screenName = {});
     bool isPlaylistKeyBlocked(const QString &plKey) const;
     bool isPipeWireReady() const;
     void restoreSingleScreenFromConfig(QScreen *scr);
