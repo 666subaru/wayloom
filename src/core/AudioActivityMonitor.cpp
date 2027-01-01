@@ -11,10 +11,21 @@
 #include <QRegularExpression>
 #include <QStandardPaths>
 #include <QVector>
+#include <cmath>
+#include <cstring>
 
 namespace wayloom {
 
 namespace {
+// Keep wallpapers muted this long after the last audible sample, so gaps between tracks
+// do not briefly leak wallpaper audio.
+constexpr int kSilenceHoldMs = 3000;
+// Without a level meter only the polls refresh the hold, so it has to outlast a slow poll.
+constexpr int kUnmeteredHoldMs = 4000;
+constexpr int kMeterStartupMs = 1200;
+constexpr int kMaxMeters = 4;
+constexpr float kAudiblePeak = 2e-5f; // about -94 dBFS: anything but digital silence
+
 bool isIgnoredMediaRole(const QString &role) {
     const QString r = role.trimmed().toLower();
     return r == QLatin1String("notification") || r == QLatin1String("event");
@@ -181,7 +192,16 @@ AudioActivityMonitor::AudioActivityMonitor(QObject *parent)
     : QObject(parent)
     , m_pollTimer(new QTimer(this))
     , m_pwDumpPath(QStandardPaths::findExecutable(QStringLiteral("pw-dump")))
-    , m_pactlPath(QStandardPaths::findExecutable(QStringLiteral("pactl"))) {
+    , m_pactlPath(QStandardPaths::findExecutable(QStringLiteral("pactl")))
+    , m_pwRecordPath(QStandardPaths::findExecutable(QStringLiteral("pw-record")))
+    , m_releaseTimer(new QTimer(this)) {
+    m_releaseTimer->setSingleShot(true);
+    connect(m_releaseTimer, &QTimer::timeout, this, [this]() {
+        if (m_otherAudioPlaying) {
+            m_otherAudioPlaying = false;
+            Q_EMIT otherAudioPlayingChanged(false);
+        }
+    });
     m_pollTimer->setInterval(1500);
     connect(m_pollTimer, &QTimer::timeout, this, &AudioActivityMonitor::pollNow);
 }
@@ -196,6 +216,17 @@ AudioActivityMonitor::~AudioActivityMonitor() {
         }
         m_probeProc->deleteLater();
     }
+    for (const LevelMeter &m : std::as_const(m_meters)) {
+        if (m.proc) {
+            m.proc->disconnect(this);
+            m.proc->kill();
+        }
+    }
+    for (const LevelMeter &m : std::as_const(m_meters)) {
+        if (m.proc) {
+            m.proc->waitForFinished(300);
+        }
+    }
 }
 
 void AudioActivityMonitor::setExcludedPidsProvider(std::function<QSet<qint64>()> provider) {
@@ -207,22 +238,16 @@ void AudioActivityMonitor::setEnabled(bool enabled) {
         return;
     }
     m_enabled = enabled;
-    m_silentStreak = 0;
 
     if (!m_enabled) {
         m_pollTimer->stop();
         if (m_probeProc) {
             QProcess *old = m_probeProc;
             m_probeProc = nullptr;
-            old->disconnect(this);
-            if (old->state() != QProcess::NotRunning) {
-                connect(old, &QProcess::finished, old, &QObject::deleteLater);
-                connect(old, &QProcess::errorOccurred, old, &QObject::deleteLater);
-                old->kill();
-            } else {
-                old->deleteLater();
-            }
+            discardProcess(old);
         }
+        stopMeters();
+        m_releaseTimer->stop();
         if (m_otherAudioPlaying) {
             m_otherAudioPlaying = false;
             Q_EMIT otherAudioPlayingChanged(false);
@@ -235,6 +260,9 @@ void AudioActivityMonitor::setEnabled(bool enabled) {
     }
     if (m_pactlPath.isEmpty()) {
         m_pactlPath = QStandardPaths::findExecutable(QStringLiteral("pactl"));
+    }
+    if (m_pwRecordPath.isEmpty()) {
+        m_pwRecordPath = QStandardPaths::findExecutable(QStringLiteral("pw-record"));
     }
 
     m_pollTimer->start();
@@ -276,10 +304,11 @@ void AudioActivityMonitor::pollNow() {
         auto descendantCheck = [selfPid](qint64 pid) {
             return isPidDescendantOf(pid, selfPid);
         };
-        const bool detected = usePwDump
-                                  ? detectExternalAudioFromPwDump(raw, selfPid, excluded, descendantCheck)
-                                  : detectExternalAudioFromPactl(QString::fromUtf8(raw), selfPid, excluded, descendantCheck);
-        handleSampleResult(detected);
+        if (usePwDump) {
+            syncMeters(externalStreamsFromPwDump(raw, selfPid, excluded, descendantCheck));
+        } else if (detectExternalAudioFromPactl(QString::fromUtf8(raw), selfPid, excluded, descendantCheck)) {
+            noteAudible(kUnmeteredHoldMs);
+        }
     });
     connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
         if (m_probeProc == proc) {
@@ -298,26 +327,136 @@ void AudioActivityMonitor::pollNow() {
     }
 }
 
-void AudioActivityMonitor::handleSampleResult(bool detectedNow) {
+void AudioActivityMonitor::noteAudible(int holdMs) {
     if (!m_enabled) {
         return;
     }
-    if (detectedNow) {
-        m_silentStreak = 0;
-        if (!m_otherAudioPlaying) {
-            m_otherAudioPlaying = true;
-            Q_EMIT otherAudioPlayingChanged(true);
+    m_releaseTimer->start(holdMs);
+    if (!m_otherAudioPlaying) {
+        m_otherAudioPlaying = true;
+        Q_EMIT otherAudioPlayingChanged(true);
+    }
+}
+
+void AudioActivityMonitor::syncMeters(const QVector<qint64> &serials) {
+    const QSet<qint64> wanted(serials.constBegin(), serials.constEnd());
+    for (auto it = m_meters.begin(); it != m_meters.end();) {
+        if (wanted.contains(it.key())) {
+            ++it;
+            continue;
         }
-    } else if (m_otherAudioPlaying) {
-        // Require 2 consecutive silent polls (~3s) before unmuting so track gaps
-        // in music players (Spotify/YouTube) don't briefly leak wallpaper audio.
-        ++m_silentStreak;
-        if (m_silentStreak >= 2) {
-            m_silentStreak = 0;
-            m_otherAudioPlaying = false;
-            Q_EMIT otherAudioPlayingChanged(false);
+        discardProcess(it->proc);
+        it = m_meters.erase(it);
+    }
+
+    bool unmetered = false;
+    for (qint64 serial : wanted) {
+        if (!m_meters.contains(serial)) {
+            if (serial <= 0 || m_pwRecordPath.isEmpty() || m_meters.size() >= kMaxMeters) {
+                unmetered = true;
+                continue;
+            }
+            startMeter(serial);
+        }
+        const LevelMeter m = m_meters.value(serial);
+        if (m.failed || (!m.gotData && m.age.elapsed() > kMeterStartupMs)) {
+            unmetered = true;
         }
     }
+    if (unmetered) {
+        noteAudible(kUnmeteredHoldMs);
+    }
+}
+
+void AudioActivityMonitor::startMeter(qint64 serial) {
+    auto *proc = new QProcess(this);
+    proc->setProcessEnvironment(cleanHostEnvironment());
+    proc->setStandardErrorFile(QProcess::nullDevice());
+
+    LevelMeter &meter = m_meters[serial];
+    meter = LevelMeter{};
+    meter.proc = proc;
+    meter.age.start();
+
+    connect(proc, &QProcess::readyReadStandardOutput, this, [this, proc, serial]() {
+        const auto it = m_meters.find(serial);
+        if (it == m_meters.end() || it->proc != proc) {
+            return;
+        }
+        it->gotData = true;
+        it->pending += proc->readAllStandardOutput();
+        if (takeAudibleSamples(it->pending)) {
+            noteAudible(kSilenceHoldMs);
+        }
+    });
+    const auto ended = [this, proc, serial]() {
+        proc->deleteLater();
+        const auto it = m_meters.find(serial);
+        if (it == m_meters.end() || it->proc != proc) {
+            return;
+        }
+        if (it->gotData) {
+            m_meters.erase(it); // Stream closed; the next poll starts over if it is still there
+        } else {
+            it->proc = nullptr;
+            it->failed = true;
+        }
+    };
+    connect(proc, &QProcess::finished, this, ended);
+    connect(proc, &QProcess::errorOccurred, this, [ended](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart) {
+            ended();
+        }
+    });
+
+    // The dont-* properties make pw-record exit instead of falling back to another source
+    // (such as the microphone); passive keeps the metered stream free to go idle. The Internal
+    // media class keeps desktops from reporting the meter as an app using the microphone.
+    proc->start(m_pwRecordPath,
+                {QStringLiteral("--raw"),
+                 QStringLiteral("--target"), QString::number(serial),
+                 QStringLiteral("--rate"), QStringLiteral("8000"),
+                 QStringLiteral("--channels"), QStringLiteral("1"),
+                 QStringLiteral("--format"), QStringLiteral("f32"),
+                 QStringLiteral("-P"),
+                 QStringLiteral("{ node.name=wayloom-level application.name=Wayloom "
+                                "media.class=Stream/Input/Audio/Internal "
+                                "node.passive=true node.dont-fallback=true node.dont-reconnect=true "
+                                "node.dont-move=true state.restore-props=false state.restore-target=false }"),
+                 QStringLiteral("-")});
+}
+
+void AudioActivityMonitor::stopMeters() {
+    for (const LevelMeter &m : std::as_const(m_meters)) {
+        discardProcess(m.proc);
+    }
+    m_meters.clear();
+}
+
+void AudioActivityMonitor::discardProcess(QProcess *proc) {
+    if (!proc) {
+        return;
+    }
+    proc->disconnect();
+    if (proc->state() == QProcess::NotRunning) {
+        proc->deleteLater();
+        return;
+    }
+    connect(proc, &QProcess::finished, proc, &QObject::deleteLater);
+    connect(proc, &QProcess::errorOccurred, proc, &QObject::deleteLater);
+    proc->kill();
+}
+
+bool AudioActivityMonitor::takeAudibleSamples(QByteArray &f32Buffer) {
+    const qsizetype count = f32Buffer.size() / qsizetype(sizeof(float));
+    bool audible = false;
+    for (qsizetype i = 0; i < count && !audible; ++i) {
+        float v = 0.0f;
+        std::memcpy(&v, f32Buffer.constData() + i * qsizetype(sizeof(float)), sizeof(float));
+        audible = std::fabs(v) > kAudiblePeak;
+    }
+    f32Buffer.remove(0, count * qsizetype(sizeof(float)));
+    return audible;
 }
 
 bool AudioActivityMonitor::isPidDescendantOf(qint64 pid, qint64 ancestorPid) {
@@ -358,13 +497,21 @@ bool AudioActivityMonitor::detectExternalAudioFromPwDump(
     qint64 selfPid,
     const QSet<qint64> &excludedPids,
     const std::function<bool(qint64)> &isDescendantOfSelf) {
+    return !externalStreamsFromPwDump(jsonBytes, selfPid, excludedPids, isDescendantOfSelf).isEmpty();
+}
+
+QVector<qint64> AudioActivityMonitor::externalStreamsFromPwDump(
+    const QByteArray &jsonBytes,
+    qint64 selfPid,
+    const QSet<qint64> &excludedPids,
+    const std::function<bool(qint64)> &isDescendantOfSelf) {
     if (jsonBytes.isEmpty()) {
-        return false;
+        return {};
     }
     QJsonParseError err{};
     const QJsonDocument doc = QJsonDocument::fromJson(jsonBytes, &err);
     if (err.error != QJsonParseError::NoError || !doc.isArray()) {
-        return false;
+        return {};
     }
 
     auto extractMetaSinkName = [](const QJsonValue &val) -> QString {
@@ -386,6 +533,7 @@ bool AudioActivityMonitor::detectExternalAudioFromPwDump(
 
     struct StreamInfo {
         int id = 0;
+        qint64 serial = 0;
         qint64 pid = 0;
         bool running = false;
         bool mutedOrSilent = false;
@@ -496,6 +644,7 @@ bool AudioActivityMonitor::detectExternalAudioFromPwDump(
 
         StreamInfo st;
         st.id = nodeId;
+        st.serial = props.value(QStringLiteral("object.serial")).toVariant().toLongLong();
         st.running = (info.value(QStringLiteral("state")).toString() == QLatin1String("running"));
         const QString role = props.value(QStringLiteral("media.role")).toString();
         st.ignoredRole = isIgnoredMediaRole(role);
@@ -626,6 +775,7 @@ bool AudioActivityMonitor::detectExternalAudioFromPwDump(
         }
     }
 
+    QVector<qint64> external;
     for (const StreamInfo &st : streams) {
         if (st.isOwn || st.isProcessor || !st.running || st.mutedOrSilent || st.ignoredRole) {
             continue;
@@ -654,10 +804,10 @@ bool AudioActivityMonitor::detectExternalAudioFromPwDump(
             }
         }
 
-        return true;
+        external.append(st.serial);
     }
 
-    return false;
+    return external;
 }
 
 bool AudioActivityMonitor::detectExternalAudioFromPactl(

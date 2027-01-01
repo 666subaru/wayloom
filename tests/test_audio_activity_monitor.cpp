@@ -274,7 +274,31 @@ int main(int argc, char *argv[]) {
               "pactl: a separate mpv player (PID only on client) mutes wallpaper");
     }
 
-    // 12. ConfigManager muteOnOtherAudio persistence roundtrip (isolated temp dir)
+    // 12. Level metering: an open stream that only carries digital silence is not playing
+    {
+        const auto pcm = [](std::initializer_list<float> v) {
+            return QByteArray(reinterpret_cast<const char *>(v.begin()), qsizetype(v.size() * sizeof(float)));
+        };
+        QByteArray silence = pcm({0.0f, 0.0f, -0.0f, 0.0f});
+        check(!AudioActivityMonitor::takeAudibleSamples(silence) && silence.isEmpty(), "level: zeros are silence");
+        QByteArray quiet = pcm({0.0f, -0.0005f});
+        check(AudioActivityMonitor::takeAudibleSamples(quiet) && quiet.isEmpty(), "level: quiet music is audible");
+        QByteArray split = pcm({0.0f, 0.5f});
+        const QByteArray tail = split.right(2);
+        split.chop(2);
+        check(!AudioActivityMonitor::takeAudibleSamples(split) && split.size() == 2, "level: partial sample is kept");
+        split += tail;
+        check(AudioActivityMonitor::takeAudibleSamples(split), "level: split sample is reassembled");
+
+        const QByteArray json = R"json([
+            {"id":30,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"media.class":"Stream/Output/Audio","object.serial":700,"application.process.id":31000}}},
+            {"id":31,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"media.class":"Stream/Output/Audio","object.serial":701,"application.process.id":5000}}}
+        ])json";
+        check(AudioActivityMonitor::externalStreamsFromPwDump(json, selfPid, excluded, isDesc) == QVector<qint64>{700},
+              "pw: only the external stream is metered");
+    }
+
+    // 13. ConfigManager muteOnOtherAudio persistence roundtrip (isolated temp dir)
     {
         QTemporaryDir tmp;
         check(tmp.isValid(), "config: created isolated temp XDG_CONFIG_HOME");
