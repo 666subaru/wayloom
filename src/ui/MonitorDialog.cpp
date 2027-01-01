@@ -353,7 +353,8 @@ void MonitorDialog::onRemoveWallpaper() {
     if (!m_manager) return;
     const QString target = m_canvas->selectedScreenName();
     if (!target.isEmpty()) {
-        m_manager->stopScreen(target);
+        // Also forget the saved entry, otherwise the wallpaper returns on the next launch
+        m_manager->clearScreenWallpaper(target);
         m_canvas->refresh();
     }
 }
