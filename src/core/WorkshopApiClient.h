@@ -6,6 +6,7 @@
 #include <QNetworkAccessManager>
 #include <QObject>
 #include <QPixmap>
+#include <QSet>
 #include <QString>
 #include <QStringList>
 #include <QVector>
@@ -48,6 +49,8 @@ public:
 
     void fetchBrowsePage(const WorkshopQuery &query);
     void fetchImage(const QString &url, const QString &cacheKey, bool thumbnail);
+    void fetchPublishedFileRatings(const QStringList &workshopIds);
+    void cancelRatingsSync();
 
     QPixmap cachedImage(const QString &cacheKey) const;
 
@@ -58,12 +61,23 @@ Q_SIGNALS:
                     int totalCount);
     void errorOccurred(const QString &message);
     void imageLoaded(const QString &cacheKey, const QPixmap &pixmap);
+    void publishedFileRatingsFetched(const QHash<QString, wayloom::AgeRating> &ratings,
+                                     const QSet<QString> &checkedIds,
+                                     bool complete);
 
 private:
+    void fetchNextRatingsBatch(quint64 epoch);
+
     QNetworkAccessManager *m_nam = nullptr;
     QNetworkReply *m_activeBrowseReply = nullptr;
+    QNetworkReply *m_activeRatingsReply = nullptr;
     QHash<QString, QPixmap> m_imageCache;
     QSet<QString> m_inFlightImages;
+    QStringList m_pendingRatingIds;
+    int m_ratingBatchOffset = 0;
+    QHash<QString, AgeRating> m_accumulatedRatings;
+    QSet<QString> m_accumulatedCheckedIds;
+    quint64 m_ratingSyncEpoch = 0;
 };
 
 } // namespace wayloom

@@ -205,6 +205,7 @@ MainWindow::MainWindow(WallpaperManager *manager, QWidget *parent)
     loadFilterUiFromConfig();
     retranslateUi();
     refreshLibrary();
+    QTimer::singleShot(1500, this, [this]() { scheduleWorkshopRatingSync(false); });
 
     connect(m_manager, &WallpaperManager::hotkeysChanged, this, &MainWindow::refreshHotkeyBadges);
 
@@ -416,7 +417,10 @@ void MainWindow::setupUi() {
     m_refreshBtn->setObjectName(QStringLiteral("GhostBtn"));
     m_refreshBtn->setIcon(UiIcons::icon(UiIcons::Name::Refresh, ghostInk, 15));
     m_refreshBtn->setIconSize(QSize(15, 15));
-    connect(m_refreshBtn, &QPushButton::clicked, this, &MainWindow::refreshLibrary);
+    connect(m_refreshBtn, &QPushButton::clicked, this, [this]() {
+        refreshLibrary();
+        scheduleWorkshopRatingSync(true);
+    });
 
     m_settingsBtn = new QPushButton(header);
     m_settingsBtn->setObjectName(QStringLiteral("GhostBtn"));
@@ -1195,7 +1199,10 @@ void MainWindow::setupWorkshopWatcher() {
     }
     connect(m_workshopWatcher, &QFileSystemWatcher::directoryChanged, this, [this]() {
         // Debounce slightly while Steam finishes writing project.json
-        QTimer::singleShot(1500, this, &MainWindow::refreshLibrary);
+        QTimer::singleShot(1500, this, [this]() {
+            refreshLibrary();
+            scheduleWorkshopRatingSync(false);
+        });
     });
 }
 
@@ -1557,6 +1564,113 @@ void MainWindow::refreshLibrary() {
     rebuildGrid();
 }
 
+void MainWindow::scheduleWorkshopRatingSync(bool forceFullRefresh) {
+    if (qEnvironmentVariableIntValue("WAYLOOM_DISABLE_NET_SYNC") > 0) {
+        return;
+    }
+    QStringList allWorkshopIds;
+    allWorkshopIds.reserve(m_allItems.size());
+    for (const WallpaperItem &it : m_allItems) {
+        if (it.source == WallpaperSource::SteamWorkshop && !it.id.isEmpty()) {
+            bool digits = true;
+            for (const QChar c : it.id) {
+                if (!c.isDigit()) { digits = false; break; }
+            }
+            if (digits) {
+                allWorkshopIds.append(it.id);
+            }
+        }
+    }
+    if (allWorkshopIds.isEmpty()) {
+        return;
+    }
+
+    qint64 lastSyncUtc = 0;
+    QSet<QString> checkedIds;
+    WorkshopScanner::loadWorkshopRatingsCache(&lastSyncUtc, &checkedIds);
+    const qint64 nowUtc = QDateTime::currentSecsSinceEpoch();
+    const bool ttlExpired = (lastSyncUtc <= 0 || (nowUtc - lastSyncUtc) >= 86400);
+
+    QStringList toFetch;
+    if (forceFullRefresh || ttlExpired) {
+        toFetch = allWorkshopIds;
+    } else {
+        for (const QString &id : allWorkshopIds) {
+            if (!checkedIds.contains(id)) {
+                toFetch.append(id);
+            }
+        }
+    }
+    if (toFetch.isEmpty()) {
+        return;
+    }
+
+    if (!m_ratingSyncClient) {
+        m_ratingSyncClient = new WorkshopApiClient(this);
+        connect(m_ratingSyncClient, &WorkshopApiClient::publishedFileRatingsFetched,
+                this, &MainWindow::onWorkshopRatingsSynced);
+    }
+    m_ratingSyncClient->fetchPublishedFileRatings(toFetch);
+}
+
+void MainWindow::onWorkshopRatingsSynced(const QHash<QString, AgeRating> &fetched,
+                                         const QSet<QString> &checkedIds,
+                                         bool complete) {
+    qint64 prevSyncUtc = 0;
+    QSet<QString> mergedChecked;
+    QHash<QString, AgeRating> merged = WorkshopScanner::loadWorkshopRatingsCache(&prevSyncUtc, &mergedChecked);
+    for (const QString &cid : checkedIds) {
+        mergedChecked.insert(cid);
+    }
+    for (auto it = fetched.constBegin(); it != fetched.constEnd(); ++it) {
+        if (it.value() != AgeRating::Unknown) {
+            merged.insert(it.key(), it.value());
+        }
+    }
+    const qint64 newSyncUtc = complete ? QDateTime::currentSecsSinceEpoch() : prevSyncUtc;
+    WorkshopScanner::saveWorkshopRatingsCache(merged, mergedChecked, newSyncUtc);
+
+    bool anyChanged = false;
+    bool selectedChanged = false;
+    const QString selKey = m_selectedItem.isValid() ? itemKey(m_selectedItem) : QString();
+
+    for (WallpaperItem &it : m_allItems) {
+        if (it.source != WallpaperSource::SteamWorkshop) {
+            continue;
+        }
+        const auto srIt = fetched.constFind(it.id);
+        if (srIt == fetched.constEnd() || srIt.value() == AgeRating::Unknown) {
+            continue;
+        }
+        if (it.detectedAgeRating != srIt.value()) {
+            it.detectedAgeRating = srIt.value();
+            applyAgeRatingOverride(it);
+            anyChanged = true;
+            if (!selKey.isEmpty() && itemKey(it) == selKey) {
+                m_selectedItem = it;
+                selectedChanged = true;
+            }
+        }
+    }
+
+    if (!anyChanged) {
+        return;
+    }
+
+    if (m_playlistBar) {
+        m_playlistBar->setLibraryItems(m_allItems);
+    }
+    rebuildGrid();
+    if (selectedChanged && m_selectedItem.isValid() && isItemAllowedByAgeFilter(m_selectedItem)) {
+        updateInspector(m_selectedItem);
+    } else if (!m_selectedItem.isValid()) {
+        clearInspector();
+    }
+    if (m_manager) {
+        m_manager->syncHotkeys();
+    }
+}
+
 void MainWindow::rebuildGrid() {
     for (WallpaperCard *c : m_cards) {
         m_gridLayout->removeWidget(c);
@@ -1755,6 +1869,8 @@ void MainWindow::rebuildGrid() {
     // Auto-select first item so detail panel is populated immediately
     if (!m_selectedItem.isValid() && !filtered.isEmpty()) {
         onCardClicked(filtered.first());
+    } else if (!m_selectedItem.isValid()) {
+        clearInspector();
     }
 
     // Rebuild pagination buttons

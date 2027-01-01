@@ -1,5 +1,6 @@
 #include "WorkshopApiClient.h"
 #include "I18n.h"
+#include "WorkshopScanner.h"
 
 #include <QCoreApplication>
 #include <QFileInfo>
@@ -16,6 +17,35 @@
 
 namespace wayloom {
 
+namespace {
+void ensureSslCertificatesLoaded() {
+    static bool sslChecked = false;
+    if (sslChecked) {
+        return;
+    }
+    sslChecked = true;
+    QSslConfiguration sslCfg = QSslConfiguration::defaultConfiguration();
+    QList<QSslCertificate> certs = sslCfg.caCertificates();
+    const QStringList caPaths = {
+        qEnvironmentVariable("SSL_CERT_FILE"),
+        QStringLiteral("/etc/ssl/certs/ca-certificates.crt"),
+        QStringLiteral("/etc/ca-certificates/extracted/tls-ca-bundle.pem"),
+        QStringLiteral("/etc/ssl/cert.pem")
+    };
+    for (const QString &p : caPaths) {
+        if (!p.isEmpty() && QFileInfo::exists(p)) {
+            const auto loaded = QSslCertificate::fromPath(p, QSsl::Pem);
+            if (!loaded.isEmpty()) {
+                certs.append(loaded);
+                sslCfg.setCaCertificates(certs);
+                QSslConfiguration::setDefaultConfiguration(sslCfg);
+                break;
+            }
+        }
+    }
+}
+} // namespace
+
 WorkshopApiClient::WorkshopApiClient(QObject *parent)
     : QObject(parent)
     , m_nam(new QNetworkAccessManager(this)) {
@@ -26,29 +56,7 @@ QPixmap WorkshopApiClient::cachedImage(const QString &cacheKey) const {
 }
 
 void WorkshopApiClient::fetchBrowsePage(const WorkshopQuery &query) {
-    static bool sslChecked = false;
-    if (!sslChecked) {
-        sslChecked = true;
-        QSslConfiguration sslCfg = QSslConfiguration::defaultConfiguration();
-        QList<QSslCertificate> certs = sslCfg.caCertificates();
-        const QStringList caPaths = {
-            qEnvironmentVariable("SSL_CERT_FILE"),
-            QStringLiteral("/etc/ssl/certs/ca-certificates.crt"),
-            QStringLiteral("/etc/ca-certificates/extracted/tls-ca-bundle.pem"),
-            QStringLiteral("/etc/ssl/cert.pem")
-        };
-        for (const QString &p : caPaths) {
-            if (!p.isEmpty() && QFileInfo::exists(p)) {
-                const auto loaded = QSslCertificate::fromPath(p, QSsl::Pem);
-                if (!loaded.isEmpty()) {
-                    certs.append(loaded);
-                    sslCfg.setCaCertificates(certs);
-                    QSslConfiguration::setDefaultConfiguration(sslCfg);
-                    break;
-                }
-            }
-        }
-    }
+    ensureSslCertificatesLoaded();
 
     if (m_activeBrowseReply) {
         m_activeBrowseReply->abort();
@@ -268,6 +276,154 @@ void WorkshopApiClient::fetchImage(const QString &url, const QString &cacheKey, 
             m_imageCache.insert(cacheKey, px);
             Q_EMIT imageLoaded(cacheKey, px);
         }
+    });
+}
+
+void WorkshopApiClient::cancelRatingsSync() {
+    ++m_ratingSyncEpoch;
+    m_pendingRatingIds.clear();
+    m_ratingBatchOffset = 0;
+    m_accumulatedRatings.clear();
+    m_accumulatedCheckedIds.clear();
+    if (m_activeRatingsReply) {
+        m_activeRatingsReply->abort();
+        m_activeRatingsReply->deleteLater();
+        m_activeRatingsReply = nullptr;
+    }
+}
+
+void WorkshopApiClient::fetchPublishedFileRatings(const QStringList &workshopIds) {
+    cancelRatingsSync();
+    ensureSslCertificatesLoaded();
+
+    static const QRegularExpression digitsOnlyRe(QStringLiteral("^[0-9]+$"));
+    QSet<QString> seen;
+    for (const QString &raw : workshopIds) {
+        const QString id = raw.trimmed();
+        if (digitsOnlyRe.match(id).hasMatch() && !seen.contains(id)) {
+            seen.insert(id);
+            m_pendingRatingIds.append(id);
+        }
+    }
+    if (m_pendingRatingIds.isEmpty()) {
+        Q_EMIT publishedFileRatingsFetched({}, {}, true);
+        return;
+    }
+
+    fetchNextRatingsBatch(m_ratingSyncEpoch);
+}
+
+void WorkshopApiClient::fetchNextRatingsBatch(quint64 epoch) {
+    if (epoch != m_ratingSyncEpoch) {
+        return;
+    }
+    if (m_ratingBatchOffset >= m_pendingRatingIds.size()) {
+        const auto ratings = m_accumulatedRatings;
+        const auto checked = m_accumulatedCheckedIds;
+        m_pendingRatingIds.clear();
+        m_accumulatedRatings.clear();
+        m_accumulatedCheckedIds.clear();
+        Q_EMIT publishedFileRatingsFetched(ratings, checked, true);
+        return;
+    }
+
+    constexpr int kBatchSize = 100;
+    const int count = qMin(kBatchSize, m_pendingRatingIds.size() - m_ratingBatchOffset);
+    QByteArray body = "itemcount=" + QByteArray::number(count);
+    QStringList batchIds;
+    batchIds.reserve(count);
+    for (int i = 0; i < count; ++i) {
+        const QString &id = m_pendingRatingIds.at(m_ratingBatchOffset + i);
+        batchIds.append(id);
+        body += "&publishedfileids[" + QByteArray::number(i) + "]=" + id.toLatin1();
+    }
+    m_ratingBatchOffset += count;
+
+    QNetworkRequest req{QUrl(QStringLiteral("https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/"))};
+    const QString ver = QCoreApplication::applicationVersion().isEmpty()
+                            ? QStringLiteral("0.5.4")
+                            : QCoreApplication::applicationVersion();
+    req.setHeader(QNetworkRequest::UserAgentHeader, QStringLiteral("Wayloom/%1").arg(ver));
+    req.setHeader(QNetworkRequest::ContentTypeHeader, QStringLiteral("application/x-www-form-urlencoded"));
+    req.setAttribute(QNetworkRequest::RedirectPolicyAttribute, QNetworkRequest::NoLessSafeRedirectPolicy);
+    req.setTransferTimeout(15000);
+
+    m_activeRatingsReply = m_nam->post(req, body);
+    QNetworkReply *reply = m_activeRatingsReply;
+
+    connect(reply, &QNetworkReply::finished, this, [this, reply, epoch, batchIds]() {
+        if (reply == m_activeRatingsReply) {
+            m_activeRatingsReply = nullptr;
+        }
+        reply->deleteLater();
+        if (epoch != m_ratingSyncEpoch || reply->error() == QNetworkReply::OperationCanceledError) {
+            return;
+        }
+
+        if (reply->error() != QNetworkReply::NoError) {
+            // Emit whatever earlier batches succeeded without marking the sync complete
+            const auto partialRatings = m_accumulatedRatings;
+            const auto partialChecked = m_accumulatedCheckedIds;
+            m_pendingRatingIds.clear();
+            m_accumulatedRatings.clear();
+            m_accumulatedCheckedIds.clear();
+            if (!partialRatings.isEmpty() || !partialChecked.isEmpty()) {
+                Q_EMIT publishedFileRatingsFetched(partialRatings, partialChecked, false);
+            }
+            return;
+        }
+
+        const QByteArray payload = reply->readAll();
+        if (payload.size() > 16 * 1024 * 1024) {
+            return;
+        }
+        QJsonParseError err{};
+        const QJsonDocument doc = QJsonDocument::fromJson(payload, &err);
+        if (err.error != QJsonParseError::NoError || !doc.isObject()) {
+            const auto partialRatings = m_accumulatedRatings;
+            const auto partialChecked = m_accumulatedCheckedIds;
+            m_pendingRatingIds.clear();
+            m_accumulatedRatings.clear();
+            m_accumulatedCheckedIds.clear();
+            if (!partialRatings.isEmpty() || !partialChecked.isEmpty()) {
+                Q_EMIT publishedFileRatingsFetched(partialRatings, partialChecked, false);
+            }
+            return;
+        }
+
+        const QJsonArray details = doc.object()
+                                       .value(QStringLiteral("response")).toObject()
+                                       .value(QStringLiteral("publishedfiledetails")).toArray();
+        for (const QString &bid : batchIds) {
+            m_accumulatedCheckedIds.insert(bid);
+        }
+        for (const QJsonValue &dv : details) {
+            if (!dv.isObject()) {
+                continue;
+            }
+            const QJsonObject d = dv.toObject();
+            const QString id = d.value(QStringLiteral("publishedfileid")).toString().trimmed();
+            if (id.isEmpty()) {
+                continue;
+            }
+            m_accumulatedCheckedIds.insert(id);
+            if (d.value(QStringLiteral("result")).toInt(0) != 1) {
+                continue;
+            }
+            QStringList tags;
+            for (const QJsonValue &tv : d.value(QStringLiteral("tags")).toArray()) {
+                const QString tag = tv.toObject().value(QStringLiteral("tag")).toString().trimmed();
+                if (!tag.isEmpty()) {
+                    tags.append(tag);
+                }
+            }
+            const AgeRating r = WorkshopScanner::parseRatingFromWorkshopTags(tags);
+            if (r != AgeRating::Unknown) {
+                m_accumulatedRatings.insert(id, r);
+            }
+        }
+
+        fetchNextRatingsBatch(epoch);
     });
 }
 

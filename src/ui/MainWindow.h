@@ -2,6 +2,7 @@
 
 #include "core/WallpaperItem.h"
 #include "core/WallpaperManager.h"
+#include "core/WorkshopApiClient.h"
 #include "ui/DiscoverBrowser.h"
 #include "ui/PlaylistBar.h"
 #include "ui/WallpaperCard.h"
@@ -81,6 +82,10 @@ private:
     void syncInspectorToActiveWallpaper();
     void applyAgeRatingOverride(WallpaperItem &item) const;
     void applyAgeRatingOverrides(QVector<WallpaperItem> &items) const;
+    void scheduleWorkshopRatingSync(bool forceFullRefresh = false);
+    void onWorkshopRatingsSynced(const QHash<QString, AgeRating> &fetched,
+                                 const QSet<QString> &checkedIds,
+                                 bool complete);
     bool isItemAllowedByAgeFilter(const WallpaperItem &item) const;
     void updateTabCounts();
     void loadFilterUiFromConfig();
@@ -102,6 +107,7 @@ private:
     bool m_loadingFilters = false;
 
     QFileSystemWatcher *m_workshopWatcher = nullptr;
+    WorkshopApiClient *m_ratingSyncClient = nullptr;
     QPropertyAnimation *m_filterSlideAnim = nullptr;
     QTimer *m_resizeTimer = nullptr;
 
