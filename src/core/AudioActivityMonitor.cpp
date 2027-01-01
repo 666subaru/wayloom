@@ -405,6 +405,25 @@ bool AudioActivityMonitor::detectExternalAudioFromPwDump(
     QHash<int, QSet<int>> linkedInputNodes;
     QVector<StreamInfo> streams;
 
+    // Native PipeWire streams (e.g. Wayloom's own in-process libmpv) carry no PID themselves;
+    // it is only recorded on the client object that owns the stream.
+    QHash<int, qint64> pidByClientId;
+    for (const QJsonValue &val : doc.array()) {
+        const QJsonObject obj = val.toObject();
+        if (obj.value(QStringLiteral("type")).toString() != QLatin1String("PipeWire:Interface:Client")) {
+            continue;
+        }
+        const QJsonObject props = obj.value(QStringLiteral("info")).toObject()
+                                      .value(QStringLiteral("props")).toObject();
+        qint64 pid = props.value(QStringLiteral("application.process.id")).toVariant().toLongLong();
+        if (pid <= 0) {
+            pid = props.value(QStringLiteral("pipewire.sec.pid")).toVariant().toLongLong();
+        }
+        if (pid > 0) {
+            pidByClientId.insert(obj.value(QStringLiteral("id")).toInt(0), pid);
+        }
+    }
+
     for (const QJsonValue &val : doc.array()) {
         if (!val.isObject()) {
             continue;
@@ -515,6 +534,9 @@ bool AudioActivityMonitor::detectExternalAudioFromPwDump(
         }
 
         st.pid = props.value(QStringLiteral("application.process.id")).toVariant().toLongLong();
+        if (st.pid <= 0) {
+            st.pid = pidByClientId.value(props.value(QStringLiteral("client.id")).toVariant().toInt(), 0);
+        }
         const QString appName = props.value(QStringLiteral("application.name")).toString();
         const QString nodeName = props.value(QStringLiteral("node.name")).toString();
         const QString binary = props.value(QStringLiteral("application.process.binary")).toString();
@@ -650,12 +672,14 @@ bool AudioActivityMonitor::detectExternalAudioFromPactl(
 
     static const QRegularExpression sinkHeaderRe(QStringLiteral(R"re(^Sink #(\d+))re"));
     static const QRegularExpression sinkInputHeaderRe(QStringLiteral(R"re(^Sink Input #(\d+))re"));
-    static const QRegularExpression otherSectionRe(QStringLiteral(R"re(^(Module|Source|Source Output|Client|Sample|Card) #)re"));
+    static const QRegularExpression clientHeaderRe(QStringLiteral(R"re(^Client #(\d+))re"));
+    static const QRegularExpression otherSectionRe(QStringLiteral(R"re(^(Module|Source|Source Output|Sample|Card) #)re"));
     static const QRegularExpression propRe(QStringLiteral(R"re(^\s*([a-zA-Z0-9._-]+)\s*=\s*"([^"]*)")re"));
     static const QRegularExpression pctRe(QStringLiteral(R"re((\d+)%)re"));
 
     struct Block {
         int sinkId = -1;
+        int clientId = -1;
         bool corked = false;
         bool muted = false;
         bool hasVolume = false;
@@ -670,14 +694,16 @@ bool AudioActivityMonitor::detectExternalAudioFromPactl(
         QString targetObject;
     };
 
-    enum class Section { None, Sink, SinkInput };
+    enum class Section { None, Sink, SinkInput, Client };
     Section sec = Section::None;
     SinkInfo curSink;
     Block curInput;
+    int curClientId = -1;
 
     QHash<int, SinkInfo> sinksById;
     QHash<QString, int> sinkIdByName;
     QVector<Block> inputs;
+    QHash<int, qint64> pidByClientId;
 
     auto flushSection = [&]() {
         if (sec == Section::Sink && curSink.id >= 0) {
@@ -703,6 +729,12 @@ bool AudioActivityMonitor::detectExternalAudioFromPactl(
             flushSection();
             sec = Section::SinkInput;
             curInput = Block{};
+            continue;
+        }
+        if (const auto m = clientHeaderRe.match(line); m.hasMatch()) {
+            flushSection();
+            sec = Section::Client;
+            curClientId = m.captured(1).toInt();
             continue;
         }
         if (otherSectionRe.match(line).hasMatch()) {
@@ -737,11 +769,23 @@ bool AudioActivityMonitor::detectExternalAudioFromPactl(
             continue;
         }
 
+        if (sec == Section::Client) {
+            if (const auto pm = propRe.match(line);
+                pm.hasMatch() && pm.captured(1) == QLatin1String("application.process.id")) {
+                pidByClientId.insert(curClientId, pm.captured(2).toLongLong());
+            }
+            continue;
+        }
+
         // Section::SinkInput
         if (trimmed.startsWith(QLatin1String("Sink:"))) {
             bool ok = false;
             const int sid = trimmed.mid(5).trimmed().toInt(&ok);
             if (ok) curInput.sinkId = sid;
+        } else if (trimmed.startsWith(QLatin1String("Client:"))) {
+            bool ok = false;
+            const int cid = trimmed.mid(7).trimmed().toInt(&ok);
+            if (ok) curInput.clientId = cid;
         } else if (trimmed.startsWith(QLatin1String("Corked:"))) {
             curInput.corked = trimmed.mid(7).trimmed().compare(QStringLiteral("yes"), Qt::CaseInsensitive) == 0;
         } else if (trimmed.startsWith(QLatin1String("Mute:"))) {
@@ -778,6 +822,13 @@ bool AudioActivityMonitor::detectExternalAudioFromPactl(
         }
     }
     flushSection();
+
+    // The Client sections come after the sink inputs, so fill in missing PIDs at the end.
+    for (Block &b : inputs) {
+        if (b.pid <= 0) {
+            b.pid = pidByClientId.value(b.clientId, 0);
+        }
+    }
 
     QSet<int> relevantSinkIds;
     for (auto it = sinksById.constBegin(); it != sinksById.constEnd(); ++it) {

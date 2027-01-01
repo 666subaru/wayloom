@@ -236,7 +236,45 @@ int main(int argc, char *argv[]) {
               "pactl: music on secondary real hardware sink (HDMI) mutes wallpaper on Speakers");
     }
 
-    // 11. ConfigManager muteOnOtherAudio persistence roundtrip (isolated temp dir)
+    // 11. Native video wallpaper: in-process libmpv streams have no PID of their own, only their client does
+    {
+        const auto dump = [](int clientPid) {
+            return QByteArray(R"json([
+            {"id":0,"type":"PipeWire:Interface:Metadata","metadata":[{"subject":0,"key":"default.audio.sink","value":{"name":"alsa_output.speaker"}}]},
+            {"id":51,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"media.class":"Audio/Sink","node.name":"alsa_output.speaker","factory.name":"api.alsa.pcm.sink","device.api":"alsa"}}},
+            {"id":92,"type":"PipeWire:Interface:Node","info":{"state":"running","props":{"media.class":"Stream/Output/Audio","application.name":"mpv","node.name":"mpv","client.id":91},"params":{"Props":[{"mute":false,"channelVolumes":[1.0,1.0]}]}}},
+            {"id":91,"type":"PipeWire:Interface:Client","info":{"props":{"application.process.id":)json") +
+                   QByteArray::number(clientPid) + QByteArray(R"json(}}},
+            {"id":500,"type":"PipeWire:Interface:Link","info":{"output-node-id":92,"input-node-id":51}}
+        ])json");
+        };
+        check(!AudioActivityMonitor::detectExternalAudioFromPwDump(dump(5000), selfPid, excluded, isDesc),
+              "pw: own in-process mpv stream (PID only on client) does not self-mute");
+        check(AudioActivityMonitor::detectExternalAudioFromPwDump(dump(31000), selfPid, excluded, isDesc),
+              "pw: a separate mpv player (PID only on client) mutes wallpaper");
+
+        const auto text = [](int clientPid) {
+            return QStringLiteral(
+                       "Sink #51\n"
+                       "\tName: alsa_output.speaker\n"
+                       "\t\tdevice.api = \"alsa\"\n"
+                       "Sink Input #48453\n"
+                       "\tClient: 48450\n"
+                       "\tSink: 51\n"
+                       "\tCorked: no\n"
+                       "\tMute: no\n"
+                       "\tVolume: front-left: 65536 / 100%\n"
+                       "\t\tapplication.name = \"mpv\"\n"
+                       "Client #48450\n"
+                       "\t\tapplication.process.id = \"%1\"\n").arg(clientPid);
+        };
+        check(!AudioActivityMonitor::detectExternalAudioFromPactl(text(5000), selfPid, excluded, isDesc),
+              "pactl: own in-process mpv stream (PID only on client) does not self-mute");
+        check(AudioActivityMonitor::detectExternalAudioFromPactl(text(31000), selfPid, excluded, isDesc),
+              "pactl: a separate mpv player (PID only on client) mutes wallpaper");
+    }
+
+    // 12. ConfigManager muteOnOtherAudio persistence roundtrip (isolated temp dir)
     {
         QTemporaryDir tmp;
         check(tmp.isValid(), "config: created isolated temp XDG_CONFIG_HOME");
