@@ -53,6 +53,128 @@ bool isOwnAudioStream(qint64 pid,
     }
     return false;
 }
+
+QString dspFamilyForText(const QString &text) {
+    const QString low = text.trimmed().toLower();
+    if (low.isEmpty()) {
+        return {};
+    }
+    if (low == QLatin1String("easyeffects") ||
+        low == QLatin1String("easy effects") ||
+        low == QLatin1String("com.github.wwmm.easyeffects") ||
+        low.startsWith(QLatin1String("easyeffects")) ||
+        low.startsWith(QLatin1String("ee_soe_")) ||
+        low.startsWith(QLatin1String("ee_sie_"))) {
+        return QStringLiteral("easyeffects");
+    }
+    if (low == QLatin1String("pulseeffects") || low.startsWith(QLatin1String("pulseeffects"))) {
+        return QStringLiteral("pulseeffects");
+    }
+    if (low == QLatin1String("jamesdsp") ||
+        low == QLatin1String("me.timschneeberger.jdsp4linux") ||
+        low.startsWith(QLatin1String("jamesdsp"))) {
+        return QStringLiteral("jamesdsp");
+    }
+    return {};
+}
+
+QString dspFamilyForStream(const QString &appName,
+                           const QString &nodeName,
+                           const QString &binaryName,
+                           const QString &appId) {
+    for (const QString *cand : {&appId, &appName, &nodeName, &binaryName}) {
+        const QString fam = dspFamilyForText(*cand);
+        if (!fam.isEmpty()) {
+            return fam;
+        }
+    }
+    return {};
+}
+
+bool isAudioProcessorStream(const QString &appName,
+                            const QString &nodeName,
+                            const QString &binaryName,
+                            const QString &appId,
+                            const QString &role,
+                            const QString &linkGroup) {
+    const QString roleLow = role.trimmed().toLower();
+    if (roleLow == QLatin1String("dsp") || roleLow == QLatin1String("filter")) {
+        return true;
+    }
+    if (!linkGroup.trimmed().isEmpty()) {
+        return true;
+    }
+    if (!dspFamilyForStream(appName, nodeName, binaryName, appId).isEmpty()) {
+        return true;
+    }
+    const QString nodeLow = nodeName.trimmed().toLower();
+    const QString appLow = appName.trimmed().toLower();
+    if (nodeLow == QLatin1String("pipewire-filter-chain") ||
+        appLow == QLatin1String("pipewire-filter-chain")) {
+        return true;
+    }
+    return false;
+}
+
+struct SinkInfo {
+    int id = 0;
+    QString name;
+    QString serial;
+    QString factory;
+    QString deviceApi;
+    QString driver;
+    QString linkGroup;
+    qint64 pid = 0;
+    bool nodeVirtual = false;
+};
+
+bool isHardwarePlaybackSink(const SinkInfo &s) {
+    const QString factoryLow = s.factory.trimmed().toLower();
+    const QString apiLow = s.deviceApi.trimmed().toLower();
+    const QString driverLow = s.driver.trimmed().toLower();
+    const QString nameLow = s.name.trimmed().toLower();
+
+    if (s.nodeVirtual || factoryLow == QLatin1String("support.null-audio-sink")) {
+        return false;
+    }
+    if (driverLow.contains(QStringLiteral("module-null-sink"))) {
+        return false;
+    }
+    if (!dspFamilyForText(nameLow).isEmpty()) {
+        return false;
+    }
+    if (apiLow == QLatin1String("alsa") ||
+        apiLow == QLatin1String("bluez5") ||
+        apiLow == QLatin1String("bluez") ||
+        apiLow == QLatin1String("raop") ||
+        apiLow == QLatin1String("jack") ||
+        apiLow == QLatin1String("oss")) {
+        return true;
+    }
+    if (factoryLow.startsWith(QLatin1String("api."))) {
+        return true;
+    }
+    if (driverLow.contains(QStringLiteral("alsa")) ||
+        driverLow.contains(QStringLiteral("bluez")) ||
+        driverLow.contains(QStringLiteral("raop")) ||
+        driverLow.contains(QStringLiteral("oss"))) {
+        return true;
+    }
+    if (nameLow.startsWith(QLatin1String("alsa_output.")) ||
+        nameLow.startsWith(QLatin1String("bluez_output.")) ||
+        nameLow.startsWith(QLatin1String("raop_sink."))) {
+        return true;
+    }
+    return false;
+}
+
+bool looksLikeVirtualMicTarget(const QString &target) {
+    const QString low = target.trimmed().toLower();
+    return low.contains(QStringLiteral("mic_in")) ||
+           low.contains(QStringLiteral("virtual_mic")) ||
+           low.contains(QStringLiteral("virtual-mic")) ||
+           low.endsWith(QStringLiteral("_mic"));
+}
 } // namespace
 
 AudioActivityMonitor::AudioActivityMonitor(QObject *parent)
@@ -168,10 +290,11 @@ void AudioActivityMonitor::pollNow() {
 
     if (usePwDump) {
         // Full pw-dump includes Nodes, Links, and Metadata (default.audio.sink) so we can
-        // ignore virtual-microphone / off-sink streams (e.g. pacat -> urdp_tablet_mic_in).
+        // distinguish real hardware/default sinks from off-sink virtual microphones & DSP chains.
         proc->start(m_pwDumpPath, {});
     } else {
-        proc->start(m_pactlPath, {QStringLiteral("list"), QStringLiteral("sink-inputs")});
+        // Full `pactl list` provides both Sink and Sink Input sections in a single command.
+        proc->start(m_pactlPath, {QStringLiteral("list")});
     }
 }
 
@@ -263,16 +386,20 @@ bool AudioActivityMonitor::detectExternalAudioFromPwDump(
 
     struct StreamInfo {
         int id = 0;
+        qint64 pid = 0;
         bool running = false;
         bool mutedOrSilent = false;
         bool ignoredRole = false;
         bool isOwn = false;
+        bool isProcessor = false;
+        QString dspFamily;
+        QString linkGroup;
         QString targetObject;
     };
 
     QString defaultSinkName;
     QString configuredDefaultSinkName;
-    QHash<int, QString> sinkNameById;
+    QHash<int, SinkInfo> sinksById;
     QHash<QString, int> sinkIdByName;
     QHash<QString, int> sinkIdBySerial;
     QHash<int, QSet<int>> linkedInputNodes;
@@ -322,13 +449,23 @@ bool AudioActivityMonitor::detectExternalAudioFromPwDump(
 
         if (mediaClass.contains(QStringLiteral("Audio/Sink"), Qt::CaseInsensitive) ||
             mediaClass.contains(QStringLiteral("Audio/Duplex"), Qt::CaseInsensitive)) {
-            const QString name = props.value(QStringLiteral("node.name")).toString().trimmed();
-            if (nodeId > 0 && !name.isEmpty()) {
-                sinkNameById.insert(nodeId, name);
-                sinkIdByName.insert(name, nodeId);
-                const QString serial = props.value(QStringLiteral("object.serial")).toVariant().toString().trimmed();
-                if (!serial.isEmpty()) {
-                    sinkIdBySerial.insert(serial, nodeId);
+            SinkInfo si;
+            si.id = nodeId;
+            si.name = props.value(QStringLiteral("node.name")).toString().trimmed();
+            si.serial = props.value(QStringLiteral("object.serial")).toVariant().toString().trimmed();
+            si.factory = props.value(QStringLiteral("factory.name")).toString().trimmed();
+            si.deviceApi = props.value(QStringLiteral("device.api")).toString().trimmed();
+            si.linkGroup = props.value(QStringLiteral("node.link-group")).toString().trimmed();
+            si.pid = props.value(QStringLiteral("application.process.id")).toVariant().toLongLong();
+            const QJsonValue virtVal = props.value(QStringLiteral("node.virtual"));
+            si.nodeVirtual = virtVal.isBool()
+                                 ? virtVal.toBool(false)
+                                 : (virtVal.toString().compare(QStringLiteral("true"), Qt::CaseInsensitive) == 0);
+            if (si.id > 0 && !si.name.isEmpty()) {
+                sinksById.insert(si.id, si);
+                sinkIdByName.insert(si.name, si.id);
+                if (!si.serial.isEmpty()) {
+                    sinkIdBySerial.insert(si.serial, si.id);
                 }
             }
             continue;
@@ -341,7 +478,9 @@ bool AudioActivityMonitor::detectExternalAudioFromPwDump(
         StreamInfo st;
         st.id = nodeId;
         st.running = (info.value(QStringLiteral("state")).toString() == QLatin1String("running"));
-        st.ignoredRole = isIgnoredMediaRole(props.value(QStringLiteral("media.role")).toString());
+        const QString role = props.value(QStringLiteral("media.role")).toString();
+        st.ignoredRole = isIgnoredMediaRole(role);
+        st.linkGroup = props.value(QStringLiteral("node.link-group")).toString().trimmed();
         st.targetObject = props.value(QStringLiteral("target.object")).toVariant().toString().trimmed();
 
         const QJsonArray paramProps = info.value(QStringLiteral("params")).toObject()
@@ -375,11 +514,14 @@ bool AudioActivityMonitor::detectExternalAudioFromPwDump(
             }
         }
 
-        const qint64 pid = props.value(QStringLiteral("application.process.id")).toVariant().toLongLong();
+        st.pid = props.value(QStringLiteral("application.process.id")).toVariant().toLongLong();
         const QString appName = props.value(QStringLiteral("application.name")).toString();
         const QString nodeName = props.value(QStringLiteral("node.name")).toString();
         const QString binary = props.value(QStringLiteral("application.process.binary")).toString();
-        st.isOwn = isOwnAudioStream(pid, appName, nodeName, binary, selfPid, excludedPids, isDescendantOfSelf);
+        const QString appId = props.value(QStringLiteral("application.id")).toString();
+        st.isOwn = isOwnAudioStream(st.pid, appName, nodeName, binary, selfPid, excludedPids, isDescendantOfSelf);
+        st.dspFamily = dspFamilyForStream(appName, nodeName, binary, appId);
+        st.isProcessor = isAudioProcessorStream(appName, nodeName, binary, appId, role, st.linkGroup);
         streams.append(std::move(st));
     }
 
@@ -389,14 +531,39 @@ bool AudioActivityMonitor::detectExternalAudioFromPwDump(
         if (sinkIdBySerial.contains(target)) return sinkIdBySerial.value(target);
         bool ok = false;
         const int asId = target.toInt(&ok);
-        if (ok && sinkNameById.contains(asId)) return asId;
+        if (ok && sinksById.contains(asId)) return asId;
         return 0;
     };
 
-    // Relevant sinks = system default playback sink + any sink currently receiving Wayloom's own audio.
-    // Streams routed exclusively to unrelated sinks (e.g. virtual microphones like urdp_tablet_mic_in,
-    // DroidCam/OBS mic null-sinks, or EasyEffects internal hardware output) will not falsely mute wallpapers.
+    auto streamTargetSinks = [&](const StreamInfo &st) -> QSet<int> {
+        QSet<int> out;
+        for (int inId : linkedInputNodes.value(st.id)) {
+            if (sinksById.contains(inId)) {
+                out.insert(inId);
+            }
+        }
+        if (out.isEmpty() && !st.targetObject.isEmpty()) {
+            const int targetSid = resolveSinkId(st.targetObject);
+            if (targetSid > 0) {
+                out.insert(targetSid);
+            }
+        }
+        return out;
+    };
+
+    // Relevant playback sinks =
+    //  1) All real hardware/network playback sinks (Speakers, HDMI/DP, Bluetooth, USB DAC, etc.)
+    //  2) The system default playback sink (covers selected virtual sinks like urdp_tablet or easyeffects_sink)
+    //  3) Any sink currently receiving Wayloom's own audio
+    //  4) Any virtual DSP sink (e.g. easyeffects_sink / jamesdsp_sink) backed by a DSP stream feeding a relevant sink
+    // Off-sink virtual null sinks (e.g. urdp_tablet_mic_in, OBS/DroidCam virtual mics) stay excluded.
     QSet<int> relevantSinkIds;
+    for (auto it = sinksById.constBegin(); it != sinksById.constEnd(); ++it) {
+        if (isHardwarePlaybackSink(it.value())) {
+            relevantSinkIds.insert(it.key());
+        }
+    }
+
     const QString effectiveDefaultSink = !defaultSinkName.isEmpty() ? defaultSinkName : configuredDefaultSinkName;
     if (!effectiveDefaultSink.isEmpty()) {
         const int defId = sinkIdByName.value(effectiveDefaultSink, 0);
@@ -404,34 +571,49 @@ bool AudioActivityMonitor::detectExternalAudioFromPwDump(
             relevantSinkIds.insert(defId);
         }
     }
+
     for (const StreamInfo &st : streams) {
         if (!st.isOwn) continue;
-        for (int inId : linkedInputNodes.value(st.id)) {
-            if (sinkNameById.contains(inId)) {
-                relevantSinkIds.insert(inId);
+        relevantSinkIds.unite(streamTargetSinks(st));
+    }
+
+    // Propagate through DSP/filter-chain processors so apps routed into a virtual DSP sink
+    // (like Spotify -> easyeffects_sink -> EasyEffects -> Speaker) still count when Speaker is default.
+    for (const StreamInfo &st : streams) {
+        if (!st.isProcessor) continue;
+        const QSet<int> procOut = streamTargetSinks(st);
+        bool feedsRelevant = false;
+        for (int sid : procOut) {
+            if (relevantSinkIds.contains(sid)) {
+                feedsRelevant = true;
+                break;
             }
         }
-        const int tId = resolveSinkId(st.targetObject);
-        if (tId > 0) {
-            relevantSinkIds.insert(tId);
+        if (!feedsRelevant) continue;
+
+        for (auto it = sinksById.constBegin(); it != sinksById.constEnd(); ++it) {
+            const SinkInfo &si = it.value();
+            if (relevantSinkIds.contains(si.id)) continue;
+            const bool directLink = linkedInputNodes.value(si.id).contains(st.id);
+            const bool sameLinkGroup = !st.linkGroup.isEmpty() && si.linkGroup == st.linkGroup;
+            const bool samePid = st.pid > 0 && si.pid == st.pid;
+            const bool sameDspFamily = !st.dspFamily.isEmpty() && dspFamilyForText(si.name) == st.dspFamily;
+            if (directLink || sameLinkGroup || samePid || sameDspFamily) {
+                relevantSinkIds.insert(si.id);
+            }
         }
     }
 
     for (const StreamInfo &st : streams) {
-        if (st.isOwn || !st.running || st.mutedOrSilent || st.ignoredRole) {
+        if (st.isOwn || st.isProcessor || !st.running || st.mutedOrSilent || st.ignoredRole) {
             continue;
         }
 
         if (!relevantSinkIds.isEmpty()) {
-            QSet<int> streamSinks;
-            for (int inId : linkedInputNodes.value(st.id)) {
-                if (sinkNameById.contains(inId)) {
-                    streamSinks.insert(inId);
-                }
-            }
-            if (!streamSinks.isEmpty()) {
+            const QSet<int> targetSinks = streamTargetSinks(st);
+            if (!targetSinks.isEmpty()) {
                 bool onRelevantSink = false;
-                for (int sid : streamSinks) {
+                for (int sid : targetSinks) {
                     if (relevantSinkIds.contains(sid)) {
                         onRelevantSink = true;
                         break;
@@ -441,11 +623,10 @@ bool AudioActivityMonitor::detectExternalAudioFromPwDump(
                     continue;
                 }
             } else if (!st.targetObject.isEmpty()) {
-                const int targetSid = resolveSinkId(st.targetObject);
-                if (targetSid > 0 && !relevantSinkIds.contains(targetSid)) {
+                if (looksLikeVirtualMicTarget(st.targetObject) && st.targetObject != effectiveDefaultSink) {
                     continue;
                 }
-                if (targetSid == 0 && !effectiveDefaultSink.isEmpty() && st.targetObject != effectiveDefaultSink) {
+                if (!effectiveDefaultSink.isEmpty() && st.targetObject != effectiveDefaultSink) {
                     continue;
                 }
             }
@@ -461,17 +642,19 @@ bool AudioActivityMonitor::detectExternalAudioFromPactl(
     const QString &pactlText,
     qint64 selfPid,
     const QSet<qint64> &excludedPids,
-    const std::function<bool(qint64)> &isDescendantOfSelf) {
+    const std::function<bool(qint64)> &isDescendantOfSelf,
+    const QString &defaultSinkName) {
     if (pactlText.isEmpty()) {
         return false;
     }
 
-    static const QRegularExpression sinkInputRe(QStringLiteral(R"re(^Sink Input #(\d+))re"));
+    static const QRegularExpression sinkHeaderRe(QStringLiteral(R"re(^Sink #(\d+))re"));
+    static const QRegularExpression sinkInputHeaderRe(QStringLiteral(R"re(^Sink Input #(\d+))re"));
+    static const QRegularExpression otherSectionRe(QStringLiteral(R"re(^(Module|Source|Source Output|Client|Sample|Card) #)re"));
     static const QRegularExpression propRe(QStringLiteral(R"re(^\s*([a-zA-Z0-9._-]+)\s*=\s*"([^"]*)")re"));
     static const QRegularExpression pctRe(QStringLiteral(R"re((\d+)%)re"));
 
     struct Block {
-        bool valid = false;
         int sinkId = -1;
         bool corked = false;
         bool muted = false;
@@ -481,72 +664,153 @@ bool AudioActivityMonitor::detectExternalAudioFromPactl(
         QString appName;
         QString nodeName;
         QString binary;
+        QString appId;
         QString role;
+        QString linkGroup;
+        QString targetObject;
     };
 
-    QVector<Block> blocks;
-    Block cur;
-    for (const QString &line : pactlText.split(QLatin1Char('\n'))) {
-        if (sinkInputRe.match(line).hasMatch()) {
-            if (cur.valid) {
-                blocks.append(cur);
+    enum class Section { None, Sink, SinkInput };
+    Section sec = Section::None;
+    SinkInfo curSink;
+    Block curInput;
+
+    QHash<int, SinkInfo> sinksById;
+    QHash<QString, int> sinkIdByName;
+    QVector<Block> inputs;
+
+    auto flushSection = [&]() {
+        if (sec == Section::Sink && curSink.id >= 0) {
+            sinksById.insert(curSink.id, curSink);
+            if (!curSink.name.isEmpty()) {
+                sinkIdByName.insert(curSink.name, curSink.id);
             }
-            cur = Block{};
-            cur.valid = true;
+        } else if (sec == Section::SinkInput) {
+            inputs.append(curInput);
+        }
+        sec = Section::None;
+    };
+
+    for (const QString &line : pactlText.split(QLatin1Char('\n'))) {
+        if (const auto m = sinkHeaderRe.match(line); m.hasMatch()) {
+            flushSection();
+            sec = Section::Sink;
+            curSink = SinkInfo{};
+            curSink.id = m.captured(1).toInt();
             continue;
         }
-        if (!cur.valid) {
+        if (sinkInputHeaderRe.match(line).hasMatch()) {
+            flushSection();
+            sec = Section::SinkInput;
+            curInput = Block{};
             continue;
         }
+        if (otherSectionRe.match(line).hasMatch()) {
+            flushSection();
+            continue;
+        }
+        if (sec == Section::None) {
+            continue;
+        }
+
         const QString trimmed = line.trimmed();
+        if (sec == Section::Sink) {
+            if (trimmed.startsWith(QLatin1String("Name:"))) {
+                curSink.name = trimmed.mid(5).trimmed();
+            } else if (trimmed.startsWith(QLatin1String("Driver:"))) {
+                curSink.driver = trimmed.mid(7).trimmed();
+            } else if (const auto pm = propRe.match(line); pm.hasMatch()) {
+                const QString key = pm.captured(1);
+                const QString val = pm.captured(2);
+                if (key == QLatin1String("factory.name")) {
+                    curSink.factory = val;
+                } else if (key == QLatin1String("device.api")) {
+                    curSink.deviceApi = val;
+                } else if (key == QLatin1String("node.virtual")) {
+                    curSink.nodeVirtual = (val.compare(QStringLiteral("true"), Qt::CaseInsensitive) == 0);
+                } else if (key == QLatin1String("node.link-group")) {
+                    curSink.linkGroup = val;
+                } else if (key == QLatin1String("application.process.id")) {
+                    curSink.pid = val.toLongLong();
+                }
+            }
+            continue;
+        }
+
+        // Section::SinkInput
         if (trimmed.startsWith(QLatin1String("Sink:"))) {
             bool ok = false;
             const int sid = trimmed.mid(5).trimmed().toInt(&ok);
-            if (ok) cur.sinkId = sid;
+            if (ok) curInput.sinkId = sid;
         } else if (trimmed.startsWith(QLatin1String("Corked:"))) {
-            cur.corked = trimmed.mid(7).trimmed().compare(QStringLiteral("yes"), Qt::CaseInsensitive) == 0;
+            curInput.corked = trimmed.mid(7).trimmed().compare(QStringLiteral("yes"), Qt::CaseInsensitive) == 0;
         } else if (trimmed.startsWith(QLatin1String("Mute:"))) {
-            cur.muted = trimmed.mid(5).trimmed().compare(QStringLiteral("yes"), Qt::CaseInsensitive) == 0;
+            curInput.muted = trimmed.mid(5).trimmed().compare(QStringLiteral("yes"), Qt::CaseInsensitive) == 0;
         } else if (trimmed.startsWith(QLatin1String("Volume:"))) {
-            cur.hasVolume = true;
+            curInput.hasVolume = true;
             auto it = pctRe.globalMatch(trimmed);
             while (it.hasNext()) {
                 if (it.next().captured(1).toInt() > 0) {
-                    cur.anyNonZeroVol = true;
+                    curInput.anyNonZeroVol = true;
                     break;
                 }
             }
-        } else {
-            const auto pm = propRe.match(line);
-            if (pm.hasMatch()) {
-                const QString key = pm.captured(1);
-                const QString val = pm.captured(2);
-                if (key == QLatin1String("application.process.id")) {
-                    cur.pid = val.toLongLong();
-                } else if (key == QLatin1String("application.name")) {
-                    cur.appName = val;
-                } else if (key == QLatin1String("node.name")) {
-                    cur.nodeName = val;
-                } else if (key == QLatin1String("application.process.binary")) {
-                    cur.binary = val;
-                } else if (key == QLatin1String("media.role")) {
-                    cur.role = val;
+        } else if (const auto pm = propRe.match(line); pm.hasMatch()) {
+            const QString key = pm.captured(1);
+            const QString val = pm.captured(2);
+            if (key == QLatin1String("application.process.id")) {
+                curInput.pid = val.toLongLong();
+            } else if (key == QLatin1String("application.name")) {
+                curInput.appName = val;
+            } else if (key == QLatin1String("node.name")) {
+                curInput.nodeName = val;
+            } else if (key == QLatin1String("application.process.binary")) {
+                curInput.binary = val;
+            } else if (key == QLatin1String("application.id")) {
+                curInput.appId = val;
+            } else if (key == QLatin1String("media.role")) {
+                curInput.role = val;
+            } else if (key == QLatin1String("node.link-group")) {
+                curInput.linkGroup = val;
+            } else if (key == QLatin1String("target.object")) {
+                curInput.targetObject = val;
+            }
+        }
+    }
+    flushSection();
+
+    QSet<int> relevantSinkIds;
+    for (auto it = sinksById.constBegin(); it != sinksById.constEnd(); ++it) {
+        if (isHardwarePlaybackSink(it.value())) {
+            relevantSinkIds.insert(it.key());
+        }
+    }
+    if (!defaultSinkName.isEmpty() && sinkIdByName.contains(defaultSinkName)) {
+        relevantSinkIds.insert(sinkIdByName.value(defaultSinkName));
+    }
+    for (const Block &b : inputs) {
+        if (b.sinkId >= 0 && isOwnAudioStream(b.pid, b.appName, b.nodeName, b.binary, selfPid, excludedPids, isDescendantOfSelf)) {
+            relevantSinkIds.insert(b.sinkId);
+        }
+    }
+    for (const Block &b : inputs) {
+        if (!isAudioProcessorStream(b.appName, b.nodeName, b.binary, b.appId, b.role, b.linkGroup)) {
+            continue;
+        }
+        if (b.sinkId >= 0 && relevantSinkIds.contains(b.sinkId)) {
+            const QString fam = dspFamilyForStream(b.appName, b.nodeName, b.binary, b.appId);
+            for (auto it = sinksById.constBegin(); it != sinksById.constEnd(); ++it) {
+                const SinkInfo &si = it.value();
+                if ((!b.linkGroup.isEmpty() && si.linkGroup == b.linkGroup) ||
+                    (b.pid > 0 && si.pid == b.pid) ||
+                    (!fam.isEmpty() && dspFamilyForText(si.name) == fam)) {
+                    relevantSinkIds.insert(si.id);
                 }
             }
         }
     }
-    if (cur.valid) {
-        blocks.append(cur);
-    }
 
-    QSet<int> ownSinkIds;
-    for (const Block &b : blocks) {
-        if (b.sinkId >= 0 && isOwnAudioStream(b.pid, b.appName, b.nodeName, b.binary, selfPid, excludedPids, isDescendantOfSelf)) {
-            ownSinkIds.insert(b.sinkId);
-        }
-    }
-
-    for (const Block &b : blocks) {
+    for (const Block &b : inputs) {
         if (b.corked || b.muted) {
             continue;
         }
@@ -559,7 +823,14 @@ bool AudioActivityMonitor::detectExternalAudioFromPactl(
         if (isOwnAudioStream(b.pid, b.appName, b.nodeName, b.binary, selfPid, excludedPids, isDescendantOfSelf)) {
             continue;
         }
-        if (!ownSinkIds.isEmpty() && b.sinkId >= 0 && !ownSinkIds.contains(b.sinkId)) {
+        if (isAudioProcessorStream(b.appName, b.nodeName, b.binary, b.appId, b.role, b.linkGroup)) {
+            continue;
+        }
+        if (!sinksById.isEmpty() && b.sinkId >= 0) {
+            if (!relevantSinkIds.contains(b.sinkId)) {
+                continue;
+            }
+        } else if (!b.targetObject.isEmpty() && looksLikeVirtualMicTarget(b.targetObject)) {
             continue;
         }
         return true;

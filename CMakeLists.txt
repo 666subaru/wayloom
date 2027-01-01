@@ -128,3 +128,18 @@ target_compile_options(wayloom PRIVATE
 install(TARGETS wayloom RUNTIME DESTINATION bin)
 install(FILES packaging/wayloom.desktop DESTINATION share/applications)
 install(FILES resources/wayloom-icon.png DESTINATION share/icons/hicolor/256x256/apps RENAME wayloom.png)
+
+include(CTest)
+if(BUILD_TESTING)
+    add_executable(wayloom_audio_tests
+        tests/test_audio_activity_monitor.cpp
+        src/core/AudioActivityMonitor.h
+        src/core/AudioActivityMonitor.cpp
+        src/core/ConfigManager.h
+        src/core/ConfigManager.cpp
+    )
+    target_include_directories(wayloom_audio_tests PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src)
+    target_link_libraries(wayloom_audio_tests PRIVATE Qt6::Core Qt6::Gui)
+    target_compile_options(wayloom_audio_tests PRIVATE -Wall -Wextra -Wno-unused-parameter)
+    add_test(NAME AudioActivityMonitorTests COMMAND wayloom_audio_tests)
+endif()

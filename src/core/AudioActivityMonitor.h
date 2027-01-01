@@ -11,9 +11,11 @@
 
 namespace wayloom {
 
-// Monitors PipeWire (pw-dump Node) or PulseAudio (pactl list sink-inputs) asynchronously
+// Monitors PipeWire (pw-dump) or PulseAudio (pactl list) asynchronously
 // to detect whether any external application (music player, browser, game, etc.) is
-// currently playing audible audio, strictly excluding Wayloom's own wallpaper backends.
+// currently playing audible audio on any real playback sink (or the default/wallpaper sink),
+// strictly excluding Wayloom's own wallpaper backends, DSP/filter chains (e.g. EasyEffects),
+// and off-sink virtual microphone null sinks (e.g. pacat -> urdp_tablet_mic_in).
 class AudioActivityMonitor : public QObject {
     Q_OBJECT
 
@@ -39,7 +41,8 @@ public:
         const QString &pactlText,
         qint64 selfPid,
         const QSet<qint64> &excludedPids,
-        const std::function<bool(qint64)> &isDescendantOfSelf = {});
+        const std::function<bool(qint64)> &isDescendantOfSelf = {},
+        const QString &defaultSinkName = {});
 
     static bool isPidDescendantOf(qint64 pid, qint64 ancestorPid);
 
